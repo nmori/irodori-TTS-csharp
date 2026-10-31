@@ -132,6 +132,7 @@ internal sealed class TtsBackend(
         {
             precision = modelDevice.StartsWith("cuda", StringComparison.OrdinalIgnoreCase) ? "bf16" : "fp32";
         }
+        precision = FitPrecisionToDevice(precision, modelDevice, log);
         string codecPrecision = option("codec-precision") ?? "fp32";
         // A precision the device cannot run fails now, not after the model download.
         InferenceRuntime.ResolveDType(precision, TorchSharp.torch.device(modelDevice));
@@ -162,6 +163,21 @@ internal sealed class TtsBackend(
             OnnxAuto = onnxAuto,
             PrepareReferenceAction = runtime.PrepareReference,
         };
+    }
+
+    /// <summary>
+    /// tf32 / bf16 run only on CUDA. A launcher that asks for one as a speed preference (a host app's
+    /// "quality" setting) cannot know whether this PC ends up on CUDA: the CUDA build of LibTorch may not be
+    /// downloaded yet, or the user chose the CPU. Rather than refuse to start, such a request falls back to fp32
+    /// on the CPU, with a line in the log. An unknown name is left as is, so it still fails with its message.
+    /// </summary>
+    internal static string FitPrecisionToDevice(string precision, string modelDevice, Action<string> log)
+    {
+        bool cudaOnly = precision.Trim().Equals("tf32", StringComparison.OrdinalIgnoreCase)
+            || precision.Trim().Equals("bf16", StringComparison.OrdinalIgnoreCase);
+        if (!cudaOnly || modelDevice.StartsWith("cuda", StringComparison.OrdinalIgnoreCase)) return precision;
+        log($"[backend] precision {precision.Trim()} needs CUDA; using fp32 on {modelDevice}");
+        return "fp32";
     }
 
     /// <summary>Load an ONNX model folder (also used to switch to a freshly downloaded one).</summary>
