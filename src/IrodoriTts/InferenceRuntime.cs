@@ -34,6 +34,18 @@ public sealed class RuntimeOptions
     public string CodecPrecision { get; init; } = "fp32";
     /// <summary>Where encoded reference clips are kept across runs (null: memory only).</summary>
     public string? ReferenceCacheDirectory { get; init; } = ReferenceLatentCache.DefaultDirectory;
+    /// <summary>
+    /// A codec already loaded (by another runtime) to use instead of loading <see cref="CodecWeights"/> again, when it
+    /// is on <see cref="CodecDevice"/> in <see cref="CodecPrecision"/>. The runtime takes a share of it
+    /// (<see cref="DacVaeCodec.Share"/>). The runtimes sharing it must not synthesize at the same time.
+    /// </summary>
+    public DacVaeCodec? SharedCodec { get; init; }
+
+    /// <summary>The shared codec when it fits, else the codec loaded from <see cref="CodecWeights"/>.</summary>
+    internal DacVaeCodec LoadCodec(Device codecDevice, ScalarType codecDType) =>
+        SharedCodec is { } shared && shared.Matches(codecDevice, codecDType)
+            ? shared.Share()
+            : DacVaeCodec.Load(CodecWeights, codecDevice, codecDType);
 }
 
 /// <summary>
@@ -58,6 +70,8 @@ public sealed class InferenceRuntime : IDisposable
 
     public ModelConfig ModelConfig => _model.Config;
     public int SampleRate => _codec.SampleRate;
+    /// <summary>The codec, for sharing with another runtime (<see cref="RuntimeOptions.SharedCodec"/>).</summary>
+    public DacVaeCodec Codec => _codec;
 
     private InferenceRuntime(TextToLatentRFDiT model, TextTokenizer tokenizer, TextTokenizer? captionTokenizer, DacVaeCodec codec,
         Device modelDevice, int textMaxLen, int captionMaxLen, double maxRefSeconds, int? fixedTargetLatentSteps, ReferenceLatentCache refCache)
@@ -208,9 +222,10 @@ public sealed class InferenceRuntime : IDisposable
             : LegacyMaxRefSeconds;
         int? fixedSteps = GetInt(inferenceCfg, "fixed_target_latent_steps");
 
-        var codec = DacVaeCodec.Load(options.CodecWeights, codecDevice, codecDType);
+        var codec = options.LoadCodec(codecDevice, codecDType);
         if (cfg.LatentDim != codec.LatentDim)
         {
+            codec.Dispose();
             throw new InvalidDataException($"Latent dimension mismatch: checkpoint latent_dim={cfg.LatentDim} but codec latent_dim={codec.LatentDim}.");
         }
         var refCache = new ReferenceLatentCache(directory: options.ReferenceCacheDirectory,

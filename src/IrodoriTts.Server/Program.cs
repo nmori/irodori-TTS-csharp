@@ -100,6 +100,72 @@ catch (Exception ex)
 }
 
 var engine = new SwitchableEngine(new BackendEngine(backend));
+ISpeechEngine mainEngine = engine;
+// On TorchSharp the main model and v5 share the codec and run one at a time, and on a GPU they are loaded so that
+// they fit in its memory (GpuResidency). Not with the downloadable ONNX model, which replaces the main engine.
+GpuResidency? residency = null;
+IrodoriTts.Codec.DacVaeCodec? sharedCodec = null;
+if (!opts.ContainsKey("no-v5") && backend.TorchPlan is { } mainPlan && backend.Codec is { } mainCodec && backend.OnnxAuto is null)
+{
+    long? budget = !mainPlan.OnCuda ? null
+        : Args.Str(opts, "gpu-memory-mb") is string budgetMb ? long.Parse(budgetMb, CultureInfo.InvariantCulture) * 1048576
+        : backend.GpuMemoryBeforeLoad?.Free;
+    long workspace = long.Parse(Args.Str(opts, "gpu-workspace-mb") ?? "1536", CultureInfo.InvariantCulture) * 1048576;
+    residency = new GpuResidency(budget, workspace, Console.WriteLine);
+    sharedCodec = mainCodec.Share();
+    residency.SharedBytes = sharedCodec.ParameterBytes;
+    if (budget is long b)
+    {
+        Console.WriteLine($"[gpu] {b / 1048576} MB available to the models (free before loading" +
+            $"{(backend.GpuMemoryBeforeLoad is { } m ? $", of {m.Total / 1048576} MB" : "")}); " +
+            $"{options.ModelName} {mainPlan.EstimateModelBytes() / 1048576} MB, codec {residency.SharedBytes / 1048576} MB (shared), " +
+            $"workspace {workspace / 1048576} MB");
+    }
+    mainEngine = new ResidentModel(residency, options.ModelName,
+        saving => new BackendEngine(TtsBackend.LoadTorch(saving ? mainPlan with { Precision = "bf16" } : mainPlan, Console.WriteLine, sharedCodec: sharedCodec)),
+        saving => mainPlan.EstimateModelBytes(saving ? "bf16" : null),
+        loaded: engine.Current);
+}
+// Irodori-TTS v5, served as a second model next to the first and loaded (and downloaded) on its first request.
+var extraModels = new Dictionary<string, ISpeechEngine>(StringComparer.Ordinal);
+LazyEngine? v5Engine = null;
+if (!opts.ContainsKey("no-v5"))
+{
+    string v5Name = Args.Str(opts, "v5-model-name") ?? "irodori-tts-v5";
+    string? V5Option(string key) => key switch
+    {
+        "checkpoint" => Args.Str(opts, "v5-checkpoint"),
+        "hf-checkpoint" => Args.Str(opts, "v5-checkpoint") is null ? Args.Str(opts, "v5-hf-checkpoint") ?? "Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only" : null,
+        "model-precision" => Args.Str(opts, "v5-model-precision") ?? Args.EngineOption(opts, key, Environment.GetEnvironmentVariable),
+        _ => Args.EngineOption(opts, key, Environment.GetEnvironmentVariable),
+    };
+    v5Engine = new LazyEngine(() =>
+    {
+        Console.WriteLine($"[v5] loading model '{v5Name}' on first use");
+        // Downloaded first, while the main model keeps serving; then loaded where it fits (GpuResidency).
+        var plan = TtsBackend.ResolveTorchAsync(V5Option, Console.WriteLine).GetAwaiter().GetResult();
+        ISpeechEngine Load(bool memorySaving)
+        {
+            var loaded = TtsBackend.LoadTorch(memorySaving ? plan with { Precision = "bf16" } : plan, Console.WriteLine, sharedCodec: sharedCodec);
+            if (!loaded.IsV5) Console.WriteLine($"[v5] warning: {loaded.Description} is not a v5 checkpoint");
+            return new BackendEngine(loaded);
+        }
+        if (residency is null) return Load(false);
+        var resident = new ResidentModel(residency, v5Name, Load, saving => plan.EstimateModelBytes(saving ? "bf16" : null));
+        try
+        {
+            resident.EnsureLoaded();
+        }
+        catch
+        {
+            resident.Dispose();
+            throw;
+        }
+        return resident;
+    }, v5Name);
+    extraModels[v5Name] = v5Engine;
+    Console.WriteLine($"[server] model '{v5Name}' available (loaded on first request)");
+}
 var onnxStatus = new StatusBox();
 if (backend.OnnxAuto is not null)
 {
@@ -113,15 +179,16 @@ try
         Host = options.Host, Port = options.Port, ModelName = options.ModelName, ApiKey = options.ApiKey,
         DefaultVoice = options.DefaultVoice, AllowNoRef = options.AllowNoRef, VoicesDir = options.VoicesDir,
         ModelStatus = backend.OnnxAuto is null ? null : () => onnxStatus.Value?.ToJson(),
-    }, engine);
+        ExtraModels = extraModels,
+    }, mainEngine);
     app.Lifetime.ApplicationStopping.Register(stopping.Cancel);
     Console.WriteLine($"[server] Irodori-TTS C# server listening on http://{options.Host}:{options.Port} (model='{options.ModelName}', voices='{Path.GetFullPath(options.VoicesDir)}')");
     // In the background so the port opens at once; a request arriving meanwhile waits for it (synthesis is serialized).
     // GPU only: the CPU has no kernel setup to amortize, and the warm-up would only hold up an early request.
     bool warm = !opts.ContainsKey("no-warmup");
-    var warmup = warm && OnGpu(backend) ? Task.Run(() => Warmup(backend)) : Task.CompletedTask;
+    var warmup = warm && OnGpu(backend) ? Task.Run(() => Warmup(mainEngine)) : Task.CompletedTask;
     // Then encode every voice's reference clips, so no voice is slow on its first request.
-    var prepare = warmup.ContinueWith(_ => ServerApp.PrepareVoices(engine, options.VoicesDir, options.AllowNoRef, Console.WriteLine, stopping.Token),
+    var prepare = warmup.ContinueWith(_ => ServerApp.PrepareVoices(mainEngine, options.VoicesDir, options.AllowNoRef, Console.WriteLine, stopping.Token),
         TaskScheduler.Default);
     // On a discrete non-NVIDIA GPU: download (or update) the ONNX model while serving, then switch to it.
     var onnxUpdate = backend.OnnxAuto is { } plan
@@ -135,7 +202,10 @@ try
 }
 finally
 {
-    ((BackendEngine)engine.Current).Backend.Dispose();
+    v5Engine?.Dispose();
+    if (mainEngine is ResidentModel residentMain) residentMain.Dispose();
+    else ((BackendEngine)engine.Current).Dispose();
+    sharedCodec?.Dispose();
 }
 return 0;
 
@@ -182,8 +252,8 @@ async Task UpdateOnnxAsync(OnnxAutoPlan plan, Task warmup, bool warm, Cancellati
         await warmup;  // do not load next to a warm-up still running on the old engine
         var next = TtsBackend.LoadOnnx(dir, plan.Device, key => Args.Str(opts, key), key => opts.ContainsKey(key),
             Console.WriteLine, plan);
-        if (warm) Warmup(next);
         var nextEngine = new BackendEngine(next);
+        if (warm) Warmup(nextEngine);
         ServerApp.PrepareVoices(nextEngine, options.VoicesDir, options.AllowNoRef, Console.WriteLine, cancellationToken);
         var previous = (BackendEngine)engine.Swap(nextEngine);
         previous.Backend.Dispose();
@@ -206,7 +276,7 @@ async Task UpdateOnnxAsync(OnnxAutoPlan plan, Task warmup, bool warm, Cancellati
 // The first synthesis pays for CUDA / WebGPU kernel setup and for the codec encoder (~1 s on an RTX 4050).
 // Run it once at start-up: a no-reference sentence, then one step with (1 s of) that audio as the reference so
 // the reference-encoding path is warm too.
-static void Warmup(TtsBackend backend)
+static void Warmup(ISpeechEngine backend)
 {
     var watch = System.Diagnostics.Stopwatch.StartNew();
     try
@@ -245,9 +315,10 @@ internal sealed class StatusBox
 }
 
 /// <summary>Adapts the shared <see cref="TtsBackend"/> to the server's engine interface.</summary>
-internal sealed class BackendEngine(TtsBackend backend) : ISpeechEngine
+internal sealed class BackendEngine(TtsBackend backend) : ISpeechEngine, IDisposable
 {
     public TtsBackend Backend => backend;
+    public void Dispose() => backend.Dispose();
     public string Description => backend.Description;
     public bool IsMeanFlow => backend.IsMeanFlow;
     public SamplingResult Synthesize(SamplingRequest request) => backend.Synthesize(request);
@@ -275,6 +346,17 @@ internal static class Args
           --parent-pid <PID>         Exit when that process exits
           --no-warmup                Skip the background warm-up synthesis at start-up on a GPU (the first request is then ~1 s slower)
 
+        Irodori-TTS v5: served as a second model "irodori-tts-v5" (TorchSharp, same device), loaded and downloaded
+        only on its first request or on POST /v1/models/irodori-tts-v5/load (status: /health "models"):
+          --no-v5                    Do not serve it
+          --v5-checkpoint <PATH> | --v5-hf-checkpoint <REPO>   default Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only
+          --v5-model-name <NAME>     default irodori-tts-v5
+          --v5-model-precision <P>   default: --model-precision
+        On TorchSharp both models share the codec and synthesize one at a time. On a CUDA GPU they are loaded so that
+        they fit in its memory: as configured when both fit; else both in bf16; else only the model in use stays on
+        the GPU (the other is loaded again by its next request). Decisions: "[gpu]" lines; state: /health "models".
+          --gpu-memory-mb <MB>       Memory the models may use (default: what is free before the server loads them)
+          --gpu-workspace-mb <MB>    Working memory of one synthesis, default 1536
         Engine (same as the irodori-tts CLI):
           --backend auto|torch|onnx  --onnx-dir <DIR>  --onnx-device webgpu|cpu  --onnx-encoders-on-cpu  --onnx-decoder-fp32
           --webgpu-power high-performance|low-power

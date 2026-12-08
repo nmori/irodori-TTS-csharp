@@ -24,7 +24,33 @@ public sealed class SamplingRequest
     public SamplingRequest Clone() => (SamplingRequest)MemberwiseClone();
 
     /// <summary>Style / voice-design caption (caption-conditioned checkpoints only).</summary>
+    /// <remarks>
+    /// v5 checkpoints have separate voice and style captions; there this caption is the voice caption of a request
+    /// without a speaker reference and the style caption of one with a reference, unless
+    /// <see cref="VoiceCaption"/> / <see cref="StyleCaption"/> are set.
+    /// </remarks>
     public string? Caption { get; set; }
+
+    /// <summary>v5: description of the voice to design. Cannot be combined with a speaker reference.</summary>
+    public string? VoiceCaption { get; set; }
+    /// <summary>v5: description of the speaking style (emotion, pace, ...).</summary>
+    public string? StyleCaption { get; set; }
+    /// <summary>v5: token limit of the voice caption; null uses the checkpoint's.</summary>
+    public int? MaxVoiceLen { get; set; }
+    /// <summary>v5: token limit of the style caption; null uses the checkpoint's.</summary>
+    public int? MaxStyleLen { get; set; }
+    /// <summary>v5: guidance scale of the voice caption.</summary>
+    public double CfgScaleVoice { get; set; } = 3.0;
+    /// <summary>v5: guidance scale of the style caption.</summary>
+    public double CfgScaleStyle { get; set; } = 5.0;
+    /// <summary>v5: guidance scale of the transcript's annotation tags (<c>&lt;whisper&gt;…&lt;/whisper&gt;</c>, <c>[laughs]</c>).</summary>
+    public double CfgScaleTag { get; set; } = 5.0;
+    /// <summary>v5: lower end of the voice caption's guidance interval (t = 1 is noise).</summary>
+    public double CfgMinTVoice { get; set; } = 0.7;
+    /// <summary>v5: lower end of the style caption's guidance interval.</summary>
+    public double CfgMinTStyle { get; set; } = 0.7;
+    /// <summary>v5: lower end of the tags' guidance interval.</summary>
+    public double CfgMinTTag { get; set; } = 0.7;
 
     /// <summary>Reference waveform file(s) for zero-shot voice cloning (WAV), concatenated in order.</summary>
     public IList<string>? RefWavs { get; set; }

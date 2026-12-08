@@ -8,6 +8,7 @@ switch (args.FirstOrDefault())
     case "model": ModelCheck.Run(args[1], args[2]); break;
     case "codec": CodecCheck.Run(args[1], args[2], args[3]); break;
     case "e2e": E2ECheck.Run(args[1], args[2], args[3], args[4]); break;
+    case "v5": V5Check.Run(args[1], args[2], args[3], args[4]); break;
     default:
         Console.Error.WriteLine("usage: ParityCheck model|codec|e2e ...");
         return 2;

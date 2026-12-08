@@ -96,7 +96,7 @@ public static class Samplers
     /// generator (<c>rng == null</c>) after <c>torch.cuda.manual_seed_all</c>. This resets the process-wide
     /// CUDA RNG state; other code drawing CUDA random numbers concurrently would shift the stream.
     /// </summary>
-    private static (Generator? Rng, Device RngDevice) MakeRng(long seed, Device device)
+    internal static (Generator? Rng, Device RngDevice) MakeRng(long seed, Device device)
     {
         if (device.type == DeviceType.CUDA)
         {
@@ -119,14 +119,14 @@ public static class Samplers
         return (new Generator((ulong)seed, torch.CPU), torch.CPU);
     }
 
-    private static Tensor Randn(long[] shape, ScalarType dtype, Device device, Generator? rng, Device rngDevice)
+    internal static Tensor Randn(long[] shape, ScalarType dtype, Device device, Generator? rng, Device rngDevice)
     {
         var x = torch.randn(shape, dtype: dtype, device: rngDevice, generator: rng);
         return rngDevice == device ? x : x.to(device);
     }
 
     /// <summary>Temporal score rescaling (https://arxiv.org/pdf/2510.01184).</summary>
-    private static Tensor TemporalScoreRescale(Tensor vPred, Tensor xT, double t, double rescaleK, double rescaleSigma)
+    internal static Tensor TemporalScoreRescale(Tensor vPred, Tensor xT, double t, double rescaleK, double rescaleSigma)
     {
         if (t >= 1.0) return vPred;
         double oneMinusT = 1.0 - t;

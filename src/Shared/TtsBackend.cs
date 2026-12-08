@@ -26,6 +26,9 @@ internal sealed class TtsBackend(
 
     public Action<SamplingRequest>? PrepareReferenceAction { get; init; }
 
+    /// <summary>An Irodori-TTS v5 model (separate voice / style captions, annotation tags).</summary>
+    public bool IsV5 { get; init; }
+
     /// <summary>The ONNX model folder in use (null on TorchSharp).</summary>
     public string? OnnxDirectory { get; init; }
 
@@ -34,6 +37,18 @@ internal sealed class TtsBackend(
     /// the server keeps it installed and up to date and switches to it (see <see cref="OnnxModelStore"/>).
     /// </summary>
     public OnnxAutoPlan? OnnxAuto { get; init; }
+
+    /// <summary>How a TorchSharp engine was loaded (null on ONNX): to load it again with another precision.</summary>
+    public TorchLoadPlan? TorchPlan { get; init; }
+
+    /// <summary>The codec of a TorchSharp engine (null on ONNX), for sharing with a second model.</summary>
+    public IrodoriTts.Codec.DacVaeCodec? Codec { get; init; }
+
+    /// <summary>
+    /// Free and total memory of the CUDA GPU just before this engine was loaded (null when not on CUDA): what the
+    /// server's models can use, other programs and the CUDA context already taken off.
+    /// </summary>
+    public (long Free, long Total)? GpuMemoryBeforeLoad { get; private set; }
 
     public void Dispose() => owner.Dispose();
 
@@ -109,7 +124,6 @@ internal sealed class TtsBackend(
             }
         }
 
-        var loadWatch = System.Diagnostics.Stopwatch.StartNew();
         if (backend == "onnx")
         {
             if (onnxDir is null) throw new ArgumentException("--backend onnx requires --onnx-dir (see tools/onnx_export).");
@@ -118,7 +132,28 @@ internal sealed class TtsBackend(
             return LoadOnnx(onnxDir, device, option, flag, log, onnxAuto);
         }
         if (backend != "torch") throw new ArgumentException($"Unknown --backend {backend}. Use auto, torch or onnx.");
+        var plan = await ResolveTorchAsync(option, log).ConfigureAwait(false);
+        // Measured before loading: the memory this server's models may share (see the server's GPU residency).
+        var gpu = plan.OnCuda ? GpuMemory.Query() : null;
+        var loaded = LoadTorch(plan, log, onnxAuto);
+        loaded.GpuMemoryBeforeLoad = gpu;
+        return loaded;
+    }
 
+    /// <summary>
+    /// Load a TorchSharp engine; LibTorch must already be prepared (<see cref="LoadAsync"/> does it). A v5
+    /// checkpoint gets the v5 runtime. Also used to load a second model next to the first (the server's v5 model).
+    /// </summary>
+    public static async Task<TtsBackend> LoadTorchAsync(Func<string, string?> option, Action<string> log, OnnxAutoPlan? onnxAuto = null) =>
+        LoadTorch(await ResolveTorchAsync(option, log).ConfigureAwait(false), log, onnxAuto);
+
+    /// <summary>
+    /// The files (downloaded when needed) and the placement of a TorchSharp engine, without loading it: a server
+    /// downloads first and decides afterwards how the model fits on the GPU (<see cref="TorchLoadPlan"/>).
+    /// </summary>
+    public static async Task<TorchLoadPlan> ResolveTorchAsync(Func<string, string?> option, Action<string> log)
+    {
+        bool cuda = TorchSharp.torch.cuda.is_available();
         string modelDevice = option("model-device") ?? (cuda ? "cuda" : "cpu");
         string codecDevice = option("codec-device") ?? modelDevice;
         string? hfCheckpoint = option("hf-checkpoint");
@@ -145,24 +180,53 @@ internal sealed class TtsBackend(
                 option("codec-repo") ?? "Aratako/Semantic-DACVAE-Japanese-32dim", "weights.pth",
                 progress: new Progress<(long D, long? T)>(x => ReportDownload("weights.pth", x.D, x.T)));
         Console.Error.WriteLine();
-        log($"[load] checkpoint={checkpoint}");
-        var runtime = InferenceRuntime.Load(new RuntimeOptions
+        return new TorchLoadPlan(checkpoint, codecWeights, option("tokenizer-dir"), modelDevice, precision, codecDevice, codecPrecision);
+    }
+
+    /// <summary>
+    /// Load a TorchSharp engine from <paramref name="plan"/>. <paramref name="sharedCodec"/>: a codec another engine
+    /// already holds, used instead of loading a second copy when it has the plan's device and precision.
+    /// </summary>
+    public static TtsBackend LoadTorch(TorchLoadPlan plan, Action<string> log, OnnxAutoPlan? onnxAuto = null, IrodoriTts.Codec.DacVaeCodec? sharedCodec = null)
+    {
+        var loadWatch = System.Diagnostics.Stopwatch.StartNew();
+        log($"[load] checkpoint={plan.Checkpoint}");
+        var runtimeOptions = new RuntimeOptions
         {
-            Checkpoint = checkpoint,
-            CodecWeights = codecWeights,
-            TokenizerDirectory = option("tokenizer-dir"),
-            ModelDevice = modelDevice,
-            ModelPrecision = precision,
-            CodecDevice = codecDevice,
-            CodecPrecision = codecPrecision,
-        });
-        log($"[load] done in {loadWatch.Elapsed.TotalSeconds:F1} s (model={modelDevice}, codec={codecDevice})");
-        return new TtsBackend(runtime.Synthesize, runtime, $"torch ({modelDevice}, {precision})",
+            Checkpoint = plan.Checkpoint,
+            CodecWeights = plan.CodecWeights,
+            TokenizerDirectory = plan.TokenizerDirectory,
+            ModelDevice = plan.ModelDevice,
+            ModelPrecision = plan.Precision,
+            CodecDevice = plan.CodecDevice,
+            CodecPrecision = plan.CodecPrecision,
+            SharedCodec = sharedCodec,
+        };
+        if (IrodoriTts.V5.InferenceRuntimeV5.IsV5Checkpoint(plan.Checkpoint))
+        {
+            var v5 = IrodoriTts.V5.InferenceRuntimeV5.Load(runtimeOptions);
+            log($"[load] v5 model done in {loadWatch.Elapsed.TotalSeconds:F1} s (model={plan.ModelDevice}, codec={plan.CodecDevice}{Shared(v5.Codec)})");
+            return new TtsBackend(v5.Synthesize, v5, $"torch v5 ({plan.ModelDevice}, {plan.Precision})", isMeanFlow: false, supportsSpeakerEmbedding: true)
+            {
+                OnnxAuto = onnxAuto,
+                PrepareReferenceAction = v5.PrepareReference,
+                IsV5 = true,
+                TorchPlan = plan,
+                Codec = v5.Codec,
+            };
+        }
+        var runtime = InferenceRuntime.Load(runtimeOptions);
+        log($"[load] done in {loadWatch.Elapsed.TotalSeconds:F1} s (model={plan.ModelDevice}, codec={plan.CodecDevice}{Shared(runtime.Codec)})");
+        return new TtsBackend(runtime.Synthesize, runtime, $"torch ({plan.ModelDevice}, {plan.Precision})",
             runtime.ModelConfig.IsMeanFlow, supportsSpeakerEmbedding: true)
         {
             OnnxAuto = onnxAuto,
             PrepareReferenceAction = runtime.PrepareReference,
+            TorchPlan = plan,
+            Codec = runtime.Codec,
         };
+
+        string Shared(IrodoriTts.Codec.DacVaeCodec codec) => ReferenceEquals(codec, sharedCodec) ? ", shared" : "";
     }
 
     /// <summary>
@@ -227,4 +291,15 @@ internal sealed class TtsBackend(
 }
 
 /// <summary>Where the downloadable ONNX model is kept and which one (see <see cref="TtsBackend.OnnxAuto"/>).</summary>
+/// <summary>The files and placement of a TorchSharp engine (<see cref="TtsBackend.ResolveTorchAsync"/>).</summary>
+internal sealed record TorchLoadPlan(string Checkpoint, string CodecWeights, string? TokenizerDirectory,
+    string ModelDevice, string Precision, string CodecDevice, string CodecPrecision)
+{
+    public bool OnCuda => ModelDevice.StartsWith("cuda", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Bytes the model's weights take on its device in <paramref name="precision"/> (default: the plan's).</summary>
+    public long EstimateModelBytes(string? precision = null) =>
+        GpuMemory.EstimateWeightBytes(Checkpoint, InferenceRuntime.ResolveDType(precision ?? Precision, TorchSharp.torch.device(ModelDevice)));
+}
+
 internal sealed record OnnxAutoPlan(string Root, string ModelId, string ManifestUrl, OnnxDevice Device);

@@ -41,6 +41,81 @@ public sealed class ServerOptions
     /// used when a request gives neither <c>irodori.X</c> nor <c>X</c>.
     /// </summary>
     public JsonObject? Defaults { get; init; }
+    /// <summary>
+    /// Further models served next to <see cref="ModelName"/>, by model id (e.g. <c>irodori-tts-v5</c>). A request
+    /// picks one with its <c>model</c> field.
+    /// </summary>
+    public IReadOnlyDictionary<string, ISpeechEngine> ExtraModels { get; init; } = new Dictionary<string, ISpeechEngine>();
+}
+
+/// <summary>
+/// An engine that is loaded on demand (e.g. a second model, downloaded only when someone asks for it): on the
+/// first synthesis, or ahead of it with <see cref="StartLoading"/>. A load failure is reported (to the waiting
+/// requests and in <see cref="Status"/>) and retried by the next request or <see cref="StartLoading"/>.
+/// </summary>
+public sealed class LazyEngine(Func<ISpeechEngine> load, string name) : ISpeechEngine, IDisposable
+{
+    private readonly object _gate = new();
+    private ISpeechEngine? _engine;
+    private Task<ISpeechEngine>? _loading;
+    private string? _error;
+
+    /// <summary>The engine once loaded (null before).</summary>
+    public ISpeechEngine? Loaded => Volatile.Read(ref _engine);
+
+    /// <summary>"not_loaded", "loading", "loaded" or "failed".</summary>
+    public string Status
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _engine is not null ? "loaded" : _loading is not null ? "loading" : _error is not null ? "failed" : "not_loaded";
+            }
+        }
+    }
+
+    /// <summary>Why the last load failed (null otherwise).</summary>
+    public string? Error
+    {
+        get { lock (_gate) return _engine is null && _loading is null ? _error : null; }
+    }
+
+    public string Description => Loaded?.Description ?? $"{name} (not loaded yet)";
+    public bool IsMeanFlow => Loaded?.IsMeanFlow ?? false;
+
+    /// <summary>Start loading in the background unless it is loaded or loading; the task ends when it is ready.</summary>
+    public Task<ISpeechEngine> StartLoading()
+    {
+        lock (_gate)
+        {
+            if (_engine is not null) return Task.FromResult(_engine);
+            if (_loading is not null) return _loading;
+            _error = null;
+            var task = Task.Run(load);
+            _loading = task;
+            task.ContinueWith(t =>
+            {
+                lock (_gate)
+                {
+                    if (t.IsCompletedSuccessfully) Volatile.Write(ref _engine, t.Result);
+                    else _error = t.Exception?.GetBaseException().Message ?? "load cancelled";
+                    _loading = null;
+                }
+            }, TaskScheduler.Default);
+            return task;
+        }
+    }
+
+    public SamplingResult Synthesize(SamplingRequest request)
+    {
+        var engine = Loaded ?? StartLoading().GetAwaiter().GetResult();
+        return engine.Synthesize(request);
+    }
+
+    public void PrepareReference(SamplingRequest request) => Loaded?.PrepareReference(request);
+
+    public void Dispose() => (Loaded as IDisposable)?.Dispose();
 }
 
 /// <summary>
@@ -212,6 +287,38 @@ public static class ServerApp
         // Character studio: generate no-reference voices, listen, and save the ones to keep as voices.
         app.MapGet("/", () => Results.Content(StudioHtml.Value, "text/html; charset=utf-8"));
 
+        IEnumerable<(string Id, ISpeechEngine Engine)> AllModels() =>
+            new[] { (o.ModelName, engine) }.Concat(o.ExtraModels.Select(kv => (kv.Key, kv.Value)));
+
+        static JsonObject ModelJson(string id, ISpeechEngine e)
+        {
+            var json = new JsonObject
+            {
+                ["id"] = id,
+                ["backend"] = e.Description,
+                ["status"] = e is LazyEngine lazy ? lazy.Status : "loaded",
+                ["error"] = (e as LazyEngine)?.Error,
+            };
+            // Under GpuResidency: whether the model is on the GPU now (else its next request loads it again) and in
+            // its memory-saving form (bf16).
+            if (((e as LazyEngine)?.Loaded as ResidentModel ?? e as ResidentModel) is { } resident)
+            {
+                json["on_gpu"] = resident.IsLoaded;
+                json["memory_saving"] = resident.MemorySaving;
+            }
+            return json;
+        }
+
+        // Load an on-demand model ahead of its first request (this server's own; the download can take minutes).
+        // Answers at once with the model's status; /health tells when it is loaded.
+        app.MapPost("/v1/models/{id}/load", (string id) =>
+        {
+            ISpeechEngine? e = id == o.ModelName ? engine : o.ExtraModels.GetValueOrDefault(id);
+            if (e is null) return Error(404, $"Model '{id}' not found.", param: "model");
+            if (e is LazyEngine lazy) _ = lazy.StartLoading();
+            return Results.Json(ModelJson(id, e));
+        });
+
         app.MapGet("/health", () => Results.Json(new JsonObject
         {
             ["status"] = "ok",
@@ -222,6 +329,8 @@ public static class ServerApp
             ["default_voice"] = o.DefaultVoice,
             ["allow_no_ref_voice"] = o.AllowNoRef,
             ["onnx_model"] = o.ModelStatus?.Invoke(),
+            // Every model id a request can name, with its engine (a lazily loaded one says so until first used).
+            ["models"] = new JsonArray(AllModels().Select(m => (JsonNode)ModelJson(m.Id, m.Engine)).ToArray()),
             // Irodori-TTS-Server's nested sections (its "model" object is not used: "model" stays the name here).
             ["voices"] = new JsonObject
             {
@@ -241,7 +350,8 @@ public static class ServerApp
         app.MapGet("/v1/models", () => Results.Json(new JsonObject
         {
             ["object"] = "list",
-            ["data"] = new JsonArray(new JsonObject { ["id"] = o.ModelName, ["object"] = "model", ["created"] = 0, ["owned_by"] = "irodori-tts" }),
+            ["data"] = new JsonArray(AllModels()
+                .Select(m => (JsonNode)new JsonObject { ["id"] = m.Id, ["object"] = "model", ["created"] = 0, ["owned_by"] = "irodori-tts" }).ToArray()),
         }));
 
         JsonObject VoiceJson(VoiceSpec v) => new()
@@ -333,7 +443,12 @@ public static class ServerApp
             // Status codes are this server's own (404 for an unknown model / voice; Irodori-TTS-Server answers 400
             // and 422), kept for the clients written against it.
             if (model is null) return Error(400, "'model' is required.", param: "model");
-            if (!model.Equals(o.ModelName, StringComparison.Ordinal)) return Error(404, $"Model '{model}' not found. Use '{o.ModelName}'.", param: "model");
+            ISpeechEngine? modelEngine = model.Equals(o.ModelName, StringComparison.Ordinal) ? engine
+                : o.ExtraModels.TryGetValue(model, out var extra) ? extra : null;
+            if (modelEngine is null)
+            {
+                return Error(404, $"Model '{model}' not found. Use {string.Join(" or ", AllModels().Select(m => $"'{m.Id}'"))}.", param: "model");
+            }
             string? input = body["input"]?.GetValue<string>();
             if (string.IsNullOrWhiteSpace(input)) return Error(400, "'input' is required.", param: "input");
             if (input.Length > MaxInputChars) return Error(400, $"'input' must be at most {MaxInputChars} characters.", param: "input");
@@ -428,7 +543,7 @@ public static class ServerApp
                 if (pieces.Count == 1)
                 {
                     if (progressive) req.OnAudioChunk = c => chunks.Writer.TryWrite(c);
-                    return engine.Synthesize(req);
+                    return modelEngine.Synthesize(req);
                 }
                 var results = new List<SamplingResult>();
                 long offset = 0;
@@ -438,7 +553,7 @@ public static class ServerApp
                     long at = offset;
                     // The length of the whole response is unknown until the last piece (TotalSamples = -1).
                     if (progressive) r.OnAudioChunk = c => chunks.Writer.TryWrite(c with { Offset = at + c.Offset, TotalSamples = -1 });
-                    var result = engine.Synthesize(r);
+                    var result = modelEngine.Synthesize(r);
                     results.Add(result);
                     offset += result.Audio.Length;
                 }
@@ -539,7 +654,7 @@ public static class ServerApp
                     for (int i = 0; i < pieces.Count; i++)
                     {
                         var piece = pieces[i];
-                        var result = await Task.Run(() => engine.Synthesize(PieceRequest(piece)));
+                        var result = await Task.Run(() => modelEngine.Synthesize(PieceRequest(piece)));
                         (seed, sampleRate) = (result.UsedSeed, result.SampleRate);
                         samples += result.Audio.Length;
                         firstAudio ??= result.Audio;
@@ -604,7 +719,7 @@ public static class ServerApp
                         : req.RefEmbed is not null ? $"speaker-embedding {Path.GetFileName(req.RefEmbed)}"
                         : req.RefWavs is { Count: > 0 } ? SpeechDiagnostics.DescribeReferences(req.RefWavs)
                         : "(none)";
-                    o.Log($"[diag] backend={engine.Description} meanflow={engine.IsMeanFlow} ref={refs} " +
+                    o.Log($"[diag] model={model} backend={modelEngine.Description} meanflow={modelEngine.IsMeanFlow} ref={refs} " +
                           $"steps={req.NumSteps?.ToString(CultureInfo.InvariantCulture) ?? "default"} speed={speed.ToString(CultureInfo.InvariantCulture)} " +
                           $"cfg={req.CfgScale?.ToString(CultureInfo.InvariantCulture) ?? $"{req.CfgScaleText.ToString(CultureInfo.InvariantCulture)}/{req.CfgScaleSpeaker.ToString(CultureInfo.InvariantCulture)}/{req.CfgScaleCaption.ToString(CultureInfo.InvariantCulture)}"}" +
                           $"{(req.Caption is null ? "" : $" caption=\"{req.Caption}\"")} pieces={pieces.Count}");
