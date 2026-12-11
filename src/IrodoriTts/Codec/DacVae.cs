@@ -60,6 +60,14 @@ public sealed class Snake1d : nn.Module<Tensor, Tensor>
         RegisterComponents();
     }
 
+    /// <summary>
+    /// Use the fused CPU Snake (<see cref="SnakeCpu"/>) for contiguous float32 CPU inputs. On by default; set
+    /// <c>IRODORI_FUSED_SNAKE=0</c> to use the LibTorch operations (bit-exact with PyTorch) instead.
+    /// </summary>
+    public static bool UseFusedCpu { get; set; } = Environment.GetEnvironmentVariable("IRODORI_FUSED_SNAKE") != "0";
+
+    private float[]? _alphaCpu, _invAlphaCpu;
+
     public override Tensor forward(Tensor x)
     {
         if (_invAlpha is null || _invAlpha.device != alpha.device || _invAlpha.dtype != alpha.dtype)
@@ -67,6 +75,14 @@ public sealed class Snake1d : nn.Module<Tensor, Tensor>
             _invAlpha?.Dispose();
             // Cached across calls: must not belong to any caller's dispose scope.
             _invAlpha = (alpha + 1e-9).reciprocal().DetachFromDisposeScope();
+            _alphaCpu = null;
+            _invAlphaCpu = null;
+        }
+        if (UseFusedCpu && SnakeCpu.Supports(x) && alpha.dtype == ScalarType.Float32)
+        {
+            _alphaCpu ??= alpha.detach().cpu().contiguous().data<float>().ToArray();
+            _invAlphaCpu ??= _invAlpha.cpu().contiguous().data<float>().ToArray();
+            return SnakeCpu.Forward(x, _alphaCpu, _invAlphaCpu);
         }
         var shape = x.shape;
         var xr = x.reshape(shape[0], shape[1], -1);
@@ -85,6 +101,8 @@ public sealed class Snake1d : nn.Module<Tensor, Tensor>
     {
         _invAlpha?.Dispose();
         _invAlpha = null;
+        _alphaCpu = null;
+        _invAlphaCpu = null;
     }
 }
 

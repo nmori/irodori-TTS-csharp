@@ -9,6 +9,9 @@ switch (args.FirstOrDefault())
     case "codec": CodecCheck.Run(args[1], args[2], args[3]); break;
     case "e2e": E2ECheck.Run(args[1], args[2], args[3], args[4]); break;
     case "v5": V5Check.Run(args[1], args[2], args[3], args[4]); break;
+    case "resbench": DecodeBench.ResidualConvs(int.Parse(args[1])); break;
+    case "convtbench": DecodeBench.ConvTranspose(int.Parse(args[1])); break;
+    case "decbench": DecodeBench.Run(args[1], int.Parse(args[2]), args.Length > 3 ? args[3] : "0"); break;
     default:
         Console.Error.WriteLine("usage: ParityCheck model|codec|e2e ...");
         return 2;
