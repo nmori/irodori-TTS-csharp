@@ -1,4 +1,4 @@
-"""Reference outputs of an Irodori-TTS v5 checkpoint for ParityCheck v5 (CPU, fp32, no watermark).
+"""Reference outputs of an Irodori-TTS v5 checkpoint (Rectified Flow or MeanFlow) for ParityCheck v5 (CPU, fp32, no watermark).
 usage: gen_v5_ref.py <model.safetensors> <dacvae weights.pth> <ref.wav> <out.safetensors>"""
 import json, os, sys, time, torch
 sys.path.insert(0, os.environ["IRODORI_TTS_REPO"])
@@ -39,6 +39,14 @@ cases = {
     "ref": SamplingRequest(text="今日はいい天気ですね。散歩に行きましょう。", ref_wav=refwav, style_caption="楽しそうに", num_steps=6, seed=7, num_candidates=2, cfg_guidance_mode="alternating", seconds=2.0),
     "plain": SamplingRequest(text=texts[2], num_steps=4, seed=3),
 }
+if rt.is_meanflow:
+    # A MeanFlow model takes no voice caption and no guidance; num_steps left unset uses its default (4).
+    # Keep in sync with the MeanFlow cases of ParityCheck V5.cs.
+    cases = {
+        "design": SamplingRequest(text=texts[1], style_caption="ささやくように優しく", seed=42),
+        "ref": SamplingRequest(text="今日はいい天気ですね。散歩に行きましょう。", ref_wav=refwav, style_caption="楽しそうに", num_steps=3, seed=7, num_candidates=2, seconds=2.0),
+        "plain": SamplingRequest(text=texts[2], seed=3),
+    }
 for name, req in cases.items():
     t0 = time.time()
     res = rt.synthesize(req)
@@ -46,4 +54,4 @@ for name, req in cases.items():
     outs[f"{name}_latent"] = latents["x"].float().contiguous()
     for i, a in enumerate(res.audios):
         outs[f"{name}_{i}"] = a.float().contiguous()
-save_file(outs, out, metadata={"normalized": json.dumps(norm, ensure_ascii=False)})
+save_file(outs, out, metadata={"normalized": json.dumps(norm, ensure_ascii=False), "meanflow": str(rt.is_meanflow)})

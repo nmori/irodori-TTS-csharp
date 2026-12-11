@@ -268,4 +268,50 @@ public static class SamplerV5
         }
         return xT.MoveToOuterDisposeScope();
     }
+
+    /// <summary>
+    /// Linear MeanFlow sampling from flow time 1 to 0 without guidance (port of <c>sample_euler_meanflow</c> in
+    /// <c>irodori_tts/meanflow.py</c>): one conditional evaluation per step, the guidance having been distilled
+    /// into the model. <paramref name="latentMask"/> (B, S) marks the frames to generate;
+    /// <paramref name="initialNoise"/> (B, S, latent_dim) is the start. Returns (B, S, latent_dim).
+    /// </summary>
+    public static Tensor SampleEulerMeanFlow(TextToLatentV5 model, ConditionsV5 cond, Tensor latentMask, Tensor initialNoise,
+        int numSteps, bool useContextKvCache = true, CancellationToken cancellationToken = default)
+    {
+        if (!model.Config.IsMeanFlow) throw new ArgumentException("SampleEulerMeanFlow requires a MeanFlow model.");
+        if (numSteps <= 0) throw new ArgumentException($"MeanFlow num_steps must be positive, got {numSteps}.");
+        using var outer = torch.NewDisposeScope();
+        var device = model.Device;
+        long batch = cond.BatchSize;
+        var xT = initialNoise.to(device).to(model.DType);
+        var contextKv = useContextKvCache ? model.ProjectContext(cond) : null;
+        // As in Python: the schedule, t and the interval length are float32.
+        float[] schedule;
+        using (var s = torch.linspace(1.0, 0.0, numSteps + 1, dtype: ScalarType.Float32))
+        {
+            schedule = s.data<float>().ToArray();
+        }
+        for (int i = 0; i < numSteps; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            float t = schedule[i];
+            float tNext = schedule[i + 1];
+            Tensor next;
+            using (torch.NewDisposeScope())
+            {
+                var tt = torch.full(new long[] { batch }, t, dtype: ScalarType.Float32, device: device);
+                var delta = torch.full(new long[] { batch }, t - tNext, dtype: ScalarType.Float32, device: device);
+                var v = model.Velocity(xT, tt, cond, latentMask, contextKv, delta);
+                float dt = tNext - t;
+                next = (xT + v * dt).MoveToOuterDisposeScope();
+            }
+            xT.Dispose();
+            xT = next;
+        }
+        if (contextKv is not null)
+        {
+            foreach (var c in contextKv) c.Dispose();
+        }
+        return xT.MoveToOuterDisposeScope();
+    }
 }

@@ -49,6 +49,29 @@ static class V5Check
             ("ref", new SamplingRequest { Text = "今日はいい天気ですね。散歩に行きましょう。", RefWavs = new[] { refwav }, StyleCaption = "楽しそうに", NumSteps = 6, Seed = 7, NumCandidates = 2, CfgGuidanceMode = CfgGuidanceMode.Alternating, Seconds = 2.0 }),
             ("plain", new SamplingRequest { Text = texts[2], NumSteps = 4, Seed = 3 }),
         };
+        if (rt.ModelConfig.IsMeanFlow)
+        {
+            // The MeanFlow cases of gen_v5_ref.py: no voice caption, no guidance options, default steps (4).
+            cases = new (string, SamplingRequest)[]
+            {
+                ("design", new SamplingRequest { Text = texts[1], StyleCaption = "ささやくように優しく", Seed = 42 }),
+                ("ref", new SamplingRequest { Text = "今日はいい天気ですね。散歩に行きましょう。", RefWavs = new[] { refwav }, StyleCaption = "楽しそうに", NumSteps = 3, Seed = 7, NumCandidates = 2, Seconds = 2.0 }),
+                ("plain", new SamplingRequest { Text = texts[2], Seed = 3 }),
+            };
+            try
+            {
+                rt.Synthesize(new SamplingRequest { Text = texts[0], VoiceCaption = "落ち着いた若い女性の声", Seed = 1 });
+                Console.WriteLine("voice caption: NOT rejected (expected an ArgumentException)");
+            }
+            catch (ArgumentException e)
+            {
+                Console.WriteLine($"voice caption: rejected OK ({e.Message})");
+            }
+        }
+        if (r.Metadata.TryGetValue("meanflow", out var refMeanFlow) && refMeanFlow != rt.ModelConfig.IsMeanFlow.ToString())
+        {
+            Console.WriteLine($"WARNING: the reference was made with meanflow={refMeanFlow}, the checkpoint has meanflow={rt.ModelConfig.IsMeanFlow}");
+        }
         foreach (var (name, req) in cases)
         {
             sw.Restart();

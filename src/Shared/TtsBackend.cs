@@ -206,7 +206,7 @@ internal sealed class TtsBackend(
         {
             var v5 = IrodoriTts.V5.InferenceRuntimeV5.Load(runtimeOptions);
             log($"[load] v5 model done in {loadWatch.Elapsed.TotalSeconds:F1} s (model={plan.ModelDevice}, codec={plan.CodecDevice}{Shared(v5.Codec)})");
-            return new TtsBackend(v5.Synthesize, v5, $"torch v5 ({plan.ModelDevice}, {plan.Precision})", isMeanFlow: false, supportsSpeakerEmbedding: true)
+            return new TtsBackend(v5.Synthesize, v5, $"torch v5 ({plan.ModelDevice}, {plan.Precision})", isMeanFlow: v5.ModelConfig.IsMeanFlow, supportsSpeakerEmbedding: true)
             {
                 OnnxAuto = onnxAuto,
                 PrepareReferenceAction = v5.PrepareReference,

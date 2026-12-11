@@ -105,7 +105,7 @@ ISpeechEngine mainEngine = engine;
 // they fit in its memory (GpuResidency). Not with the downloadable ONNX model, which replaces the main engine.
 GpuResidency? residency = null;
 IrodoriTts.Codec.DacVaeCodec? sharedCodec = null;
-if (!opts.ContainsKey("no-v5") && backend.TorchPlan is { } mainPlan && backend.Codec is { } mainCodec && backend.OnnxAuto is null)
+if (!(opts.ContainsKey("no-v5") && opts.ContainsKey("no-v5-mf")) && backend.TorchPlan is { } mainPlan && backend.Codec is { } mainCodec && backend.OnnxAuto is null)
 {
     long? budget = !mainPlan.OnCuda ? null
         : Args.Str(opts, "gpu-memory-mb") is string budgetMb ? long.Parse(budgetMb, CultureInfo.InvariantCulture) * 1048576
@@ -126,32 +126,34 @@ if (!opts.ContainsKey("no-v5") && backend.TorchPlan is { } mainPlan && backend.C
         saving => mainPlan.EstimateModelBytes(saving ? "bf16" : null),
         loaded: engine.Current);
 }
-// Irodori-TTS v5, served as a second model next to the first and loaded (and downloaded) on its first request.
+// Irodori-TTS v5 and v5 MeanFlow, served as further models next to the first and loaded (and downloaded) on their
+// first request.
 var extraModels = new Dictionary<string, ISpeechEngine>(StringComparer.Ordinal);
-LazyEngine? v5Engine = null;
-if (!opts.ContainsKey("no-v5"))
+var lazyModels = new List<LazyEngine>();
+void AddLazyModel(string optionPrefix, string defaultName, string defaultHfCheckpoint)
 {
-    string v5Name = Args.Str(opts, "v5-model-name") ?? "irodori-tts-v5";
-    string? V5Option(string key) => key switch
+    if (opts.ContainsKey($"no-{optionPrefix}")) return;
+    string name = Args.Str(opts, $"{optionPrefix}-model-name") ?? defaultName;
+    string? Option(string key) => key switch
     {
-        "checkpoint" => Args.Str(opts, "v5-checkpoint"),
-        "hf-checkpoint" => Args.Str(opts, "v5-checkpoint") is null ? Args.Str(opts, "v5-hf-checkpoint") ?? "Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only" : null,
-        "model-precision" => Args.Str(opts, "v5-model-precision") ?? Args.EngineOption(opts, key, Environment.GetEnvironmentVariable),
+        "checkpoint" => Args.Str(opts, $"{optionPrefix}-checkpoint"),
+        "hf-checkpoint" => Args.Str(opts, $"{optionPrefix}-checkpoint") is null ? Args.Str(opts, $"{optionPrefix}-hf-checkpoint") ?? defaultHfCheckpoint : null,
+        "model-precision" => Args.Str(opts, $"{optionPrefix}-model-precision") ?? Args.EngineOption(opts, key, Environment.GetEnvironmentVariable),
         _ => Args.EngineOption(opts, key, Environment.GetEnvironmentVariable),
     };
-    v5Engine = new LazyEngine(() =>
+    var lazy = new LazyEngine(() =>
     {
-        Console.WriteLine($"[v5] loading model '{v5Name}' on first use");
+        Console.WriteLine($"[{optionPrefix}] loading model '{name}' on first use");
         // Downloaded first, while the main model keeps serving; then loaded where it fits (GpuResidency).
-        var plan = TtsBackend.ResolveTorchAsync(V5Option, Console.WriteLine).GetAwaiter().GetResult();
+        var plan = TtsBackend.ResolveTorchAsync(Option, Console.WriteLine).GetAwaiter().GetResult();
         ISpeechEngine Load(bool memorySaving)
         {
             var loaded = TtsBackend.LoadTorch(memorySaving ? plan with { Precision = "bf16" } : plan, Console.WriteLine, sharedCodec: sharedCodec);
-            if (!loaded.IsV5) Console.WriteLine($"[v5] warning: {loaded.Description} is not a v5 checkpoint");
+            if (!loaded.IsV5) Console.WriteLine($"[{optionPrefix}] warning: {loaded.Description} is not a v5 checkpoint");
             return new BackendEngine(loaded);
         }
         if (residency is null) return Load(false);
-        var resident = new ResidentModel(residency, v5Name, Load, saving => plan.EstimateModelBytes(saving ? "bf16" : null));
+        var resident = new ResidentModel(residency, name, Load, saving => plan.EstimateModelBytes(saving ? "bf16" : null));
         try
         {
             resident.EnsureLoaded();
@@ -162,10 +164,15 @@ if (!opts.ContainsKey("no-v5"))
             throw;
         }
         return resident;
-    }, v5Name);
-    extraModels[v5Name] = v5Engine;
-    Console.WriteLine($"[server] model '{v5Name}' available (loaded on first request)");
+    }, name);
+    extraModels[name] = lazy;
+    lazyModels.Add(lazy);
+    Console.WriteLine($"[server] model '{name}' available (loaded on first request)");
 }
+AddLazyModel("v5", "irodori-tts-v5", "Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only");
+// MeanFlow distillation of v5-Small: 4 steps without guidance (one model evaluation per step instead of about
+// 120), so far faster, slightly below v5 in reading accuracy and voice similarity, and no voice captions.
+AddLazyModel("v5-mf", "irodori-tts-v5-mf", "Aratako/Irodori-TTS-v5-Small-MF");
 var onnxStatus = new StatusBox();
 if (backend.OnnxAuto is not null)
 {
@@ -202,7 +209,7 @@ try
 }
 finally
 {
-    v5Engine?.Dispose();
+    foreach (var lazy in lazyModels) lazy.Dispose();
     if (mainEngine is ResidentModel residentMain) residentMain.Dispose();
     else ((BackendEngine)engine.Current).Dispose();
     sharedCodec?.Dispose();
@@ -352,6 +359,11 @@ internal static class Args
           --v5-checkpoint <PATH> | --v5-hf-checkpoint <REPO>   default Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only
           --v5-model-name <NAME>     default irodori-tts-v5
           --v5-model-precision <P>   default: --model-precision
+        Irodori-TTS v5 MeanFlow (v5-Small-MF): served the same way as "irodori-tts-v5-mf". 4 steps without guidance,
+        so far faster than v5; slightly lower reading accuracy and voice similarity; no voice captions:
+          --no-v5-mf  --v5-mf-checkpoint <PATH> | --v5-mf-hf-checkpoint <REPO>   default Aratako/Irodori-TTS-v5-Small-MF
+          --v5-mf-model-name <NAME>  default irodori-tts-v5-mf
+          --v5-mf-model-precision <P>   default: --model-precision
         On TorchSharp both models share the codec and synthesize one at a time. On a CUDA GPU they are loaded so that
         they fit in its memory: as configured when both fit; else both in bf16; else only the model in use stays on
         the GPU (the other is loaded again by its next request). Decisions: "[gpu]" lines; state: /health "models".

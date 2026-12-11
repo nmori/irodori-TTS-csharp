@@ -17,11 +17,17 @@ namespace IrodoriTts.V5;
 /// <c>irodori_tts/inference_runtime.py</c>). One request at a time, its candidates in one batch.
 /// </summary>
 /// <remarks>
-/// Not ported yet: MeanFlow v5 checkpoints, <see cref="SpeakerUncondMode.Noise"/>, continuations (the model is
+/// Not ported yet: <see cref="SpeakerUncondMode.Noise"/>, continuations (the model is
 /// conditioned on an empty history) and the SilentCipher watermark.
 /// </remarks>
 public sealed class InferenceRuntimeV5 : IDisposable
 {
+    /// <summary>Default sampling steps of a Rectified Flow checkpoint (Python <c>DEFAULT_RF_STEPS</c>).</summary>
+    public const int DefaultRfSteps = 40;
+    /// <summary>Default sampling steps of a MeanFlow checkpoint (Python <c>DEFAULT_MEANFLOW_STEPS</c>).</summary>
+    public const int DefaultMeanFlowSteps = 4;
+
+
     private readonly object _lock = new();
     private readonly TextToLatentV5 _model;
     private readonly TextConditionEncoderV5 _encoder;
@@ -84,10 +90,6 @@ public sealed class InferenceRuntimeV5 : IDisposable
             throw new InvalidDataException($"Missing required metadata field 'config_json' in checkpoint: {options.Checkpoint}");
         }
         var cfg = ModelConfigV5.FromJson(JsonNode.Parse(configJson)!.AsObject(), out var defaults);
-        if (cfg.IsMeanFlow)
-        {
-            throw new NotSupportedException("MeanFlow v5 checkpoints are not supported yet.");
-        }
         if (!st.Metadata.TryGetValue("text_encoder_config_json", out var encoderJson))
         {
             throw new InvalidDataException($"Missing required metadata field 'text_encoder_config_json' in checkpoint: {options.Checkpoint}");
@@ -370,11 +372,13 @@ public sealed class InferenceRuntimeV5 : IDisposable
         int hop = _codec.HopLength;
         int sr = _codec.SampleRate;
         double FramesToSeconds(int frames) => frames * (double)hop / sr;
-        if (req.SpeakerUncondMode == SpeakerUncondMode.Noise)
+        // A MeanFlow model takes no guidance at inference, so the guidance options are not checked for it.
+        bool meanFlow = cfg.IsMeanFlow;
+        if (!meanFlow && req.SpeakerUncondMode == SpeakerUncondMode.Noise)
         {
             throw new NotSupportedException("speaker_uncond_mode='noise' is not supported for v5 checkpoints yet.");
         }
-        if (req.CfgGuidanceMode == CfgGuidanceMode.Joint)
+        if (!meanFlow && req.CfgGuidanceMode == CfgGuidanceMode.Joint)
         {
             throw new ArgumentException("cfg_guidance_mode='joint' is not available for v5 checkpoints. Use independent or alternating.");
         }
@@ -389,7 +393,13 @@ public sealed class InferenceRuntimeV5 : IDisposable
         {
             throw new ArgumentException("voice_caption cannot be combined with a speaker reference (reference audio or a Speaker Inversion embedding); choose one");
         }
-        int numSteps = req.NumSteps ?? 40;
+        // v5 MeanFlow models are distilled without voice captions (Python: meanflow_supports_voice_caption is false
+        // for a checkpoint without a train config, which a .safetensors never has).
+        if (meanFlow && voiceCaption.Trim().Length > 0)
+        {
+            throw new ArgumentException("This MeanFlow model was distilled without voice captions; use a speaker reference or no speaker condition");
+        }
+        int numSteps = req.NumSteps ?? (meanFlow ? DefaultMeanFlowSteps : DefaultRfSteps);
         if (numSteps <= 0) throw new ArgumentException($"num_steps must be > 0, got {numSteps}");
         if (req.Seconds is double s0 && (!double.IsFinite(s0) || s0 <= 0)) throw new ArgumentException($"seconds must be > 0 when provided, got {s0}");
         if (!double.IsFinite(req.DurationScale) || req.DurationScale <= 0) throw new ArgumentException($"duration_scale must be > 0, got {req.DurationScale}");
@@ -429,7 +439,13 @@ public sealed class InferenceRuntimeV5 : IDisposable
             }
         }
         var guidance = ResolveGuidance(req, usesSpeaker);
-        if (!usesSpeaker && (req.CfgScale ?? req.CfgScaleSpeaker) > 0)
+        if (meanFlow)
+        {
+            // As in Python's resolve_guidance: no tag-drop branch, no guided evaluations.
+            guidance = guidance with { ScaleText = 0.0, ScaleSpeaker = 0.0 };
+            Info($"info: MeanFlow checkpoint uses fused training-time CFG with {numSteps} NFE; runtime CFG and RF sampler controls are ignored.");
+        }
+        else if (!usesSpeaker && (req.CfgScale ?? req.CfgScaleSpeaker) > 0)
         {
             Info("info: speaker conditioning is disabled for this checkpoint or request; ignoring cfg_scale_speaker.");
         }
@@ -466,7 +482,7 @@ public sealed class InferenceRuntimeV5 : IDisposable
         var textIds = ToDevice(ids);
         var textMask = ToDevice(mask);
         // The tag-drop branch: the transcript without its tags, when the tags have their own guidance.
-        string? untaggedText = guidance.NeedsTagBranch ? TextNormalizerV5.TagDropoutText(normalizedText) : null;
+        string? untaggedText = !meanFlow && guidance.NeedsTagBranch ?TextNormalizerV5.TagDropoutText(normalizedText) : null;
         (Tensor Ids, Tensor Mask)? untagged = null;
         if (untaggedText is not null)
         {
@@ -557,7 +573,9 @@ public sealed class InferenceRuntimeV5 : IDisposable
             return Samplers.Randn(new long[] { 1, targetFrames, cfg.LatentDim }, _model.DType, _modelDevice, rng, rngDevice);
         }).ToList(), 0);
         var latentMask = torch.ones(new long[] { numCandidates, targetFrames }, dtype: ScalarType.Bool, device: _modelDevice);
-        var z = SamplerV5.SampleEulerRfCfg(_model, conditions, latentMask, noise, guidance, new RfOptionsV5
+        var z = meanFlow
+            ? SamplerV5.SampleEulerMeanFlow(_model, conditions, latentMask, noise, numSteps, req.ContextKvCache, req.CancellationToken)
+            : SamplerV5.SampleEulerRfCfg(_model, conditions, latentMask, noise, guidance, new RfOptionsV5
         {
             NumSteps = numSteps,
             Mode = req.CfgGuidanceMode,
@@ -572,7 +590,7 @@ public sealed class InferenceRuntimeV5 : IDisposable
             SwayCoeff = req.SwayCoeff,
             CancellationToken = req.CancellationToken,
         }, untaggedStates);
-        Stage("sample_rf");
+        Stage(meanFlow ? "sample_meanflow" : "sample_rf");
 
         // ---- 4. finish
         z = z.to(ScalarType.Float32).cpu();
