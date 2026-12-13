@@ -295,7 +295,7 @@ public static class LibTorchRuntime
         string dir = Path.GetFullPath(directory);
         string downloads = dir + ".download";
         Directory.CreateDirectory(downloads);
-        // Another server (or a second PlayEngine) may be installing the same runtime.
+        // Another server (or a second host app) may be installing the same runtime.
         await using var lockFile = await FileLock.AcquireAsync(Path.Combine(downloads, ".lock"),
             () => log("[runtime] another process is installing the CUDA build of LibTorch; waiting ..."), cancellationToken).ConfigureAwait(false);
         if (IsCudaInstalled(dir)) return;

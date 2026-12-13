@@ -6,9 +6,12 @@
 - HuggingFace で公開されている `model.safetensors` と DACVAE の `weights.pth` をそのまま読み込めます（変換作業は不要）
 - 同じシードを使えば Python 版とほぼ同じ音声が生成されます（CPU で検証済み。下の「検証結果」を参照）
 - 対応モデル: `Aratako/Irodori-TTS-v4.1-Small`（既定）、`Aratako/Irodori-TTS-v4.1-Small-MF`（MeanFlow）、
-  `Aratako/Irodori-TTS-v4-Large`（T5Gemma 2 のテキストエンコーダー。[下記](#v4-large)）、v2/v3 系の safetensors チェックポイント
+  `Aratako/Irodori-TTS-v4-Large`（T5Gemma 2 のテキストエンコーダー。[下記](#v4-large)）、
+  **`Aratako/Irodori-TTS-v5-Small`（量子化版を含む）と `Aratako/Irodori-TTS-v5-Small-MF`**（[下記](#irodori-tts-v5)）、v2/v3 系の safetensors チェックポイント
 - 実行方式は 2 つ: **TorchSharp**（CPU / NVIDIA CUDA）と **ONNX Runtime**（WebGPU で AMD・Intel・NVIDIA の GPU、または CPU）。
   CLI は PC に合わせて自動で選びます（[どの PC でも動かす](#どの-pc-でも動かすonnx-runtime--webgpu)）
+- OpenAI 互換の HTTP サーバー（[Irodori-TTS-Server](https://github.com/Aratako/Irodori-TTS-Server) 互換）。v4 と v5 を 1 つのサーバーで並べて出せます
+- **VOICEVOX から使えます**: VOICEVOX ENGINE 互換の API と VVPP パッケージ（[for-voicevox](for-voicevox/README.md)）
 
 ## 構成
 
@@ -22,8 +25,9 @@ src/IrodoriTts/                 ライブラリ（NuGet 参照: TorchSharp）
   Text/                         テキスト正規化, Unigram トークナイザ, 尺予測用特徴量
   Audio/                        WAV 入出力, リサンプラー, ラウドネス正規化 (BS.1770)
   IO/                           safetensors / torch.save(pickle) リーダー, HF ダウンローダー
+  V5/                           Irodori-TTS v5 の推論（モデル・尺予測・サンプラー・テキスト処理）
 src/IrodoriTts.Onnx/            ONNX Runtime 版ランタイム（WebGPU / CPU、libtorch 不要）
-src/IrodoriTts.Server/          Irodori-TTS-Server 互換の HTTP サーバー (irodori-tts-server)
+src/IrodoriTts.Server/          Irodori-TTS-Server 互換の HTTP サーバー (irodori-tts-server)。Voicevox/ に VOICEVOX 互換 API
 src/Shared/                     CLI とサーバーで共有する実行方式の自動選択
 src/IrodoriTts.Cli/             infer.py 相当の CLI (irodori-tts)
 tests/IrodoriTts.Tests/         xUnit テスト（Python 版から生成したゴールデンデータ）
@@ -31,6 +35,7 @@ tests/IrodoriTts.Server.Tests/  HTTP サーバーのテスト（偽エンジン 
 samples/SpeakServer/            サンプル: URL でテキストとシードを渡すとスピーカーで読み上げる HTTP サーバー
 tools/parity/                   Python 版との数値比較ツール
 tools/onnx_export/              ONNX 書き出しスクリプト（IrodoriTts.Onnx 用）
+for-voicevox/                   VOICEVOX 用のマニフェスト・アセットと VVPP を作るスクリプト
 ```
 
 Python 版との対応:
@@ -48,6 +53,7 @@ Python 版との対応:
 | `irodori_tts/duration.py` | `Text/DurationFeatures.cs` |
 | torchaudio `resample` / audiotools `normalize` | `Audio/AudioDsp.cs` |
 | `infer.py` | `src/IrodoriTts.Cli/Program.cs` |
+| v5 の `irodori_tts/model.py`, `rf.py`, `meanflow.py`, `inference_runtime.py`, `duration.py` | `V5/TextToLatentV5.cs`, `V5/SamplerV5.cs`, `V5/InferenceRuntimeV5.cs`, `V5/DurationPredictorV5.cs`, `V5/TextV5.cs` |
 
 ## 必要なもの
 
@@ -129,6 +135,39 @@ WavFile.WritePcm16("out.wav", new[] { result.Audio }, result.SampleRate);  // 48
 - ローカルファイルから読む場合は `InferenceRuntime.Load(new RuntimeOptions { Checkpoint = ..., CodecWeights = ... })`。
 - 動くサンプル: [samples/SpeakServer](samples/SpeakServer/README.md)（`http://127.0.0.1:8089/speak?text=こんにちは&seed=42` でスピーカーから読み上げ）
 
+## Irodori-TTS v5
+
+v5 は、声の説明（**voice caption**）と話し方の説明（**style caption**）を別々に受け取り、本文中の注釈タグ
+（`<whisper>…</whisper>`、`[laughs]` など）を考慮して長さを予測し、条件ごとに CFG をかけるモデルです。
+チェックポイントが v5 なら、CLI・サーバー・ライブラリは自動で v5 のランタイム（`V5/InferenceRuntimeV5.cs`）を使います。
+
+```powershell
+# int8 量子化版（約 1.4 GB）。CPU でも動きます
+irodori-tts --hf-checkpoint Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only `
+            --text "こんにちは。<whisper>ないしょの話です。</whisper>" --caption "落ち着いた女性の声" --no-ref --output-wav out.wav
+# MeanFlow 蒸留版: 4 ステップ・CFG なしで速い（声のキャプションは使えません）
+irodori-tts --hf-checkpoint Aratako/Irodori-TTS-v5-Small-MF --text "こんにちは。" --ref-wav reference.wav --output-wav out.wav
+```
+
+```csharp
+using var tts = InferenceRuntimeV5.Load(new RuntimeOptions { Checkpoint = ckptPath, CodecWeights = codecPath });
+var result = tts.Synthesize(new SamplingRequest
+{
+    Text = "あははっ、それ本当に言ってるの？",
+    VoiceCaption = "明るく若い女性の声",       // 参照音声と同時には使えません
+    StyleCaption = "楽しそうに、少し早口で",
+    Seed = 42,
+});
+```
+
+- `SamplingRequest` の v5 用の項目: `VoiceCaption` / `StyleCaption`（`Caption` だけを渡したときは、参照音声がなければ声の、
+  あれば話し方のキャプションとして使います）、`MaxVoiceLen` / `MaxStyleLen`、`CfgScaleVoice`（既定 3）/ `CfgScaleStyle`（5）/
+  `CfgScaleTag`（5）、`CfgMinTVoice` / `CfgMinTStyle` / `CfgMinTTag`（0.7）
+- 検証（CPU、Python 版の v5 と同じ入力・シード）: テキストの正規化とトークンは一致、生成した潜在表現と波形は fp32 と int8 の
+  どちらも最大誤差 約 1e-4。MeanFlow 版も同じく約 1e-4（`tools/parity/gen_v5_ref.py` と `ParityCheck v5`）
+- 未対応: SilentCipher の透かし（任意の機能のため）、続きの生成（履歴は空として扱います）、`SpeakerUncondMode.Noise`、ONNX 版
+- サーバーでは v4 と並べて `irodori-tts-v5` / `irodori-tts-v5-mf` として出します（[下記](#複数のモデルv4-と-v5-を並べて出す)）
+
 ## 検証結果
 
 Python 版（torch 2.10 CPU, transformers 5.12.1）と同じ入力で比較しました（CPU, fp32）。
@@ -183,7 +222,9 @@ RTX 4050 Laptop で 3 文（各 5〜8 秒、参照音声あり、ストリーミ
 | `bf16` + `--codec-precision bf16` | 0.89 秒 | 15 dB（尺も変わる） | 0.14 秒 | 13 dB |
 
 - `tf32` は重みを fp32 のまま、fp32 の行列積だけを TF32（仮数 10 ビット）で計算します。ほぼ同じ音声のまま速くなります。
-  CPU では使えません（指定するとエラーになります）。プロセス全体の設定なので、同じプロセスで後から読んだランタイムの指定が全体に効きます。
+  CPU にはありません。CPU で `tf32` / `bf16` を指定したときは、止まらずに fp32 で動きます（ログに 1 行出ます）。
+  起動する側（ホストのアプリ）は CUDA が使えるかを起動前に知れないため、こうしています。
+  プロセス全体の設定なので、同じプロセスで後から読んだランタイムの指定が全体に効きます。
 - `bf16` は RF の 40 ステップで差が積み重なり、同じ seed でも別の読み方になることがあります。MeanFlow（4 ステップ）では差は小さめです。
 - `--codec-precision bf16` は参照音声のエンコードも bf16 になるため、声の特徴と尺が変わり、seed を変えたのと同じくらい離れます。
 - コーデックの畳み込みは、`fp32` でも PyTorch の既定どおり GPU では TF32 で計算します（Python 版と同じ）。
@@ -236,6 +277,19 @@ VRAM が 6〜8 GB の GPU では `--model-precision bf16` を推奨します。
   指定の精度で確保したパラメーターへ safetensors から直接読み込みます（中間のバイト配列とコピーをなくした）。
   GPU + bf16 では、CPU 側で fp32 の重みを一度全部持つこともなくなりました（v4-Large で 13 GB → 6.6 GB）。
   meta デバイスの指定はスレッドごとなので（`Model/ModelInit.cs`）、別のスレッドの合成には影響しません
+
+### そのほかの高速化
+
+- **条件のエンコードを 1 回に**（全実行方式、結果はビット単位で同じ）: 尺の予測で作ったテキスト・話者・キャプションの
+  エンコード結果を、そのままサンプラーでも使います。RTX 4050 で MeanFlow のサンプリングが 133 → 113 ms
+- **Snake 活性化の SIMD 化**（CPU のデコード・エンコード、`Codec/SnakeCpu.cs`）: `x + sin(αx)²/α` を、L1 キャッシュに収まる
+  4096 要素ずつ、`System.Numerics.Tensors` の SIMD の sin で 1 パスで計算し、行をスレッドに分けます（LibTorch は演算ごとに
+  メモリ全体を読み書きし、帯域で律速していました）。10.4 秒の音声のデコードが 5.49 → 4.96 秒。sin の実装が LibTorch と
+  違うため、出力は最大 8e-7 だけ変わります。`IRODORI_FUSED_SNAKE=0` で以前の（PyTorch とビット単位で同じ）計算に戻せます
+- **合成の取り消し**（`SamplingRequest.CancellationToken`）: サンプラーの各ステップとデコードの各チャンクの前で確かめます。
+  サーバーはクライアントが切断したら打ち切るので、後ろのリクエストが待たされません
+- **GPU のメモリ配分**（サーバー、[下記](#gpu-のメモリへの載せ方)）: v4 と v5 を同じ GPU に載せるとき、6 GB の GPU で共有メモリに
+  あふれて 20〜80 倍遅くなっていたのを、載せ方を選んで防ぎます（5 秒の音声: 251 秒 → 1.6 秒）
 
 ## HTTP サーバー（Irodori-TTS-Server 互換）
 
@@ -324,6 +378,68 @@ irodori-tts-server --voices-dir D:\voices --model-precision bf16    # 既定で 
   libmp3lame / aac）。ffmpeg は同梱もリンクもしていません。見つからないときは 400 と理由を返します
 - `irodori.lora_adapter` で LoRA アダプターのフォルダを指定できます（[下記](#lora-アダプター)。TorchSharp 版のみ）
 - Python 版との違い: 状態コードは以前のこのサーバーのまま（不明なモデル・声は 404。本家は 400 / 422）です
+
+### 複数のモデル（v4 と v5 を並べて出す）
+
+TorchSharp で動かすとき、サーバーは起動時のモデル（`irodori-tts`、v4.1 系）に加えて、次の 2 つを出します。
+リクエストの `model` で選びます（`GET /v1/models` に全部が載ります）。
+
+| モデル ID | 中身（既定） | 読み込み |
+| --- | --- | --- |
+| `irodori-tts` | `--checkpoint` / `--hf-checkpoint`（既定 v4.1-Small。GPU がなければ v4.1-Small-MF） | 起動時 |
+| `irodori-tts-v5` | `Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only`（約 1.4 GB） | 最初のリクエストのとき（ダウンロードも） |
+| `irodori-tts-v5-mf` | `Aratako/Irodori-TTS-v5-Small-MF`（4 ステップ・CFG なし。v5 より速く、読みの正確さと声の再現は少し下） | 同上 |
+
+- 先に読み込んでおくには `POST /v1/models/{id}/load`（すぐ状態を返します）。状態は `/health` の `models[]`
+  （`status`: `not_loaded` / `loading` / `loaded` / `failed`、`error`、GPU では `on_gpu` / `memory_saving`）
+- v5 用のリクエストのオプション（`irodori.X` または最上位）: `voice_caption`、`style_caption`、`max_voice_len` / `max_style_len`、
+  `cfg_scale_voice` / `cfg_scale_style` / `cfg_scale_tag`、`cfg_min_t_voice` / `cfg_min_t_style` / `cfg_min_t_tag`。`caption` は上記の v5 の規則で振り分けます
+- オプション: `--no-v5` / `--no-v5-mf`（出さない）、`--v5-checkpoint <PATH>` / `--v5-hf-checkpoint <REPO>`、`--v5-model-name`、
+  `--v5-model-precision`（既定は `--model-precision`）。MF 版は `--v5-mf-*` で同じく指定します
+- 2 つ目以降のモデルは、ダウンロードしている間も 1 つ目のモデルで合成を続けます。モデルどうしでコーデックを共用するため（`DacVaeCodec.Share`）、
+  合成は 1 本ずつです。ONNX 版のモデルを自動取得する PC（[下記](#サーバーによるモデルの自動取得)）でも、v5 は TorchSharp で動きます
+
+### GPU のメモリへの載せ方
+
+CUDA の GPU では、モデルを読み込む前の空きメモリを予算として、v4 と v5 が収まるように載せます（`GpuResidency.cs`）。
+
+1. 設定どおりの精度で、すでに載っているモデルと一緒に収まる → そのまま載せる
+2. 全部を省メモリの形（bf16）にすれば収まる → ほかのモデルも bf16 で読み直し、これも bf16 で載せる
+3. それでも収まらない → ほかのモデルを GPU から外し、使うモデルだけを載せる（外したモデルは次のリクエストで数秒かけて読み直す）
+
+- 「収まる」は、各モデルの重み + 共用部分（コーデック）1 回分 + 合成 1 本分の作業メモリ（`--gpu-workspace-mb`、既定 1536）で数えます。
+  予算は `--gpu-memory-mb` で指定できます（既定: サーバーが何も読み込む前の空き）
+- 6 GB の GPU（RTX 4050 Laptop）では、v4（fp32、約 3 GB）+ コーデック + v5（1.4 GB）が収まらず、共有メモリ（PC の RAM）に
+  あふれて 5 秒の音声に 251 秒かかっていました。この仕組みで 2. の bf16 になり、同じ音声が 1.6 秒です
+- 判断はログの `[gpu]` の行に、今の状態は `/health` の `models[].on_gpu` / `memory_saving` に出ます
+
+### アプリに組み込む（ほかのアプリから起動する）
+
+ほかのアプリ（読み上げソフトのプラグインなど）が、サーバーを子プロセスとして起動して使うための機能です。
+
+| オプション・動き | 内容 |
+| --- | --- |
+| `--parent-pid <PID>` | そのプロセスが終わったら、サーバーも終わります（モデルが GPU のメモリを持ち続けないように） |
+| `--log-file <PATH>` | コンソールなしで起動したとき、ログをファイルに書きます（ダウンロードの進み具合は行ごと） |
+| 終了コード `3` | ポートが使われている。モデルを読む前に確かめて、すぐ終わります。起動する側は別のポートで起動し直せます |
+| 終了コード `1` | オプションやモデルの指定の誤り（理由は標準エラー / ログ） |
+| `--model-precision tf32` / `bf16` | CPU で動くことになったときは fp32 で動きます（起動する側は CUDA が使えるかを事前に知れないため） |
+| ウォームアップ | GPU では、待ち受けを始めてから裏で 1 回合成します（`--no-warmup` で無効）。その後、声フォルダの全部の声の参照音声を処理します |
+| `/health` | 起動の進み具合（`models[].status`、`onnx_model.state`）を UI に出すのに使えます |
+
+- 状態をユーザーに見せる例: 起動後に `/health` を 1 秒ごとに読み、`models[].status` が `loading` の間は「読み込み中」、
+  `onnx_model.state` が `downloading` の間は `downloaded_bytes / total_bytes` を表示する
+- 声フォルダ（`--voices-dir`）は、アプリのデータフォルダなど、アプリを入れ直しても消えない場所を指定してください
+
+### VOICEVOX から使う
+
+`--voicevox` を付けると、VOICEVOX ENGINE 互換の API（`/version`、`/speakers`、`/audio_query`、`/synthesis` など）も出します。
+声フォルダの声が話者に、サーバーのモデル（v4 / v5 / v5 高速）がスタイルになります。VOICEVOX にエンジンとして追加する
+VVPP の作り方・使い方・制限は [for-voicevox/README.md](for-voicevox/README.md) を見てください。
+
+```powershell
+pwsh for-voicevox\build-vvpp.ps1      # → out\voicevox\Irodori-TTS-<版>.vvpp
+```
 
 ### 配布用の発行（CPU 版を同梱し、CUDA 版は必要な PC だけが取得）
 
@@ -569,7 +685,7 @@ dotnet test
   量子化チェックポイントのテストは `IRODORI_TEST_QUANT_CHECKPOINTS`（`model.safetensors=参照.safetensors` を `;` 区切り。
   参照は `tools/parity/gen_quant_ref.py` で作成）で、LoRA のテストは `IRODORI_TEST_LORA_CHECKPOINT`（ベースの model.safetensors）と
   `IRODORI_TEST_LORA_DIR`（`tools/parity/gen_lora_ref.py` の出力フォルダ）で実行
-- `IrodoriTts.Server.Tests`: HTTP サーバーの全 API（偽エンジンで GPU 不要）。
+- `IrodoriTts.Server.Tests`: HTTP サーバーの全 API（VOICEVOX 互換 API・複数のモデル・GPU のメモリ配分を含む。偽エンジンで GPU 不要）。
   `IRODORI_TEST_CHECKPOINT`（`model.safetensors`）と `IRODORI_TEST_CODEC`（`weights.pth`）を設定すると、
   実モデルで HTTP → 合成 → WAV まで通すテストも実行（MeanFlow 版なら CPU で数十秒）
 
