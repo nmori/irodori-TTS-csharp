@@ -23,10 +23,54 @@ public class TensorKernelTests
         var expected = x + (alpha + 1e-9).reciprocal() * torch.sin(alpha * x).pow(2);
 
         using var _ = torch.inference_mode();
-        var actual = snake.forward(x);
+        bool fused = Snake1d.UseFusedCpu;
+        Snake1d.UseFusedCpu = false; // the LibTorch path; the fused CPU path is checked below
+        try
+        {
+            var actual = snake.forward(x);
 
-        Assert.True(expected.equal(actual).all().item<bool>());
-        Assert.True(expected.equal(snake.forward(x)).all().item<bool>(), "the cached 1/alpha must give the same result again");
+            Assert.True(expected.equal(actual).all().item<bool>());
+            Assert.True(expected.equal(snake.forward(x)).all().item<bool>(), "the cached 1/alpha must give the same result again");
+        }
+        finally
+        {
+            Snake1d.UseFusedCpu = fused;
+        }
+    }
+
+    [Fact]
+    public void FusedCpuSnakeMatchesTheReferenceFormula()
+    {
+        using var scope = torch.NewDisposeScope();
+        var snake = new Snake1d(6);
+        var alpha = snake.parameters().First();
+        // 5000 samples per row: more than one block of SnakeCpu, with a partial last block.
+        var x = torch.randn(new long[] { 2, 6, 5000 }, generator: new Generator(4)) * 3;
+        using var _ = torch.inference_mode();
+        foreach (ulong seed in new ulong[] { 3, 5 })
+        {
+            using (torch.no_grad())
+            {
+                alpha.copy_(torch.rand(1, 6, 1, generator: new Generator(seed)) * 2 + 0.1);
+            }
+            snake.ResetCache(); // new alpha: the cached per-channel values must follow
+            var expected = x + (alpha + 1e-9).reciprocal() * torch.sin(alpha * x).pow(2);
+            var actual = SnakeCpu.Supports(x) ? SnakeCpu.Forward(x, alpha.data<float>().ToArray(), (alpha + 1e-9).reciprocal().data<float>().ToArray()) : null;
+            Assert.NotNull(actual);
+            Assert.True(actual!.allclose(expected, rtol: 1e-5, atol: 1e-5), $"max abs diff {(actual - expected).abs().max().item<float>()}");
+            bool fused = Snake1d.UseFusedCpu;
+            Snake1d.UseFusedCpu = true;
+            try
+            {
+                Assert.True(snake.forward(x).allclose(expected, rtol: 1e-5, atol: 1e-5), "Snake1d must use the new alpha after ResetCache");
+            }
+            finally
+            {
+                Snake1d.UseFusedCpu = fused;
+            }
+        }
+        Assert.False(SnakeCpu.Supports(x.to(ScalarType.Float64)), "only float32 takes the fused path");
+        Assert.False(SnakeCpu.Supports(x.transpose(1, 2)), "a non-contiguous tensor takes the LibTorch path");
     }
 
     [Fact]

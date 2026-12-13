@@ -186,5 +186,31 @@ public sealed class DacVaeCodec : IDisposable
         return output;
     }
 
-    public void Dispose() => _model.Dispose();
+    private int _references = 1;
+
+    /// <summary>
+    /// Another owner of this codec (e.g. a second model on the same GPU decoding with the same weights): the
+    /// codec is freed when every owner has disposed it. Callers sharing a codec must not run it concurrently.
+    /// </summary>
+    public DacVaeCodec Share()
+    {
+        if (Interlocked.Increment(ref _references) <= 1)
+        {
+            throw new ObjectDisposedException(nameof(DacVaeCodec));
+        }
+        return this;
+    }
+
+    /// <summary>Bytes held by the codec's parameters and buffers (its share of the device memory).</summary>
+    public long ParameterBytes =>
+        _model.parameters().Sum(p => p.NumberOfElements * p.ElementSize) + _model.buffers().Sum(b => b.NumberOfElements * b.ElementSize);
+
+    /// <summary>Whether this codec runs on <paramref name="device"/> in <paramref name="dtype"/>.</summary>
+    public bool Matches(Device device, ScalarType dtype) =>
+        Device.type == device.type && Device.index == device.index && DType == dtype;
+
+    public void Dispose()
+    {
+        if (Interlocked.Decrement(ref _references) == 0) _model.Dispose();
+    }
 }

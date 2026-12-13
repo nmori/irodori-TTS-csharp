@@ -39,4 +39,18 @@ public class EngineOptionTests
         Assert.Equal("/models/env.safetensors", Option([], "checkpoint", env));
         Assert.Equal("Aratako/env-repo", Option([], "hf-checkpoint", env));
     }
+
+    [Theory]
+    [InlineData("tf32", "cuda", "tf32")]
+    [InlineData("bf16", "cuda:0", "bf16")]
+    [InlineData("fp32", "cpu", "fp32")]
+    [InlineData("tf32", "cpu", "fp32")]
+    [InlineData("bf16", "cpu", "fp32")]
+    [InlineData("fp16", "cpu", "fp16")] // unknown: left for ResolveDType to refuse with its message
+    public void ACudaOnlyPrecisionFallsBackToFp32OffCuda(string precision, string device, string expected)
+    {
+        var log = new List<string>();
+        Assert.Equal(expected, IrodoriTts.Hosting.TtsBackend.FitPrecisionToDevice(precision, device, log.Add));
+        Assert.Equal(expected != precision, log.Count == 1);
+    }
 }

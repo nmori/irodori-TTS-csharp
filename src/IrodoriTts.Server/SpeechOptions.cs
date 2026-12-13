@@ -181,6 +181,17 @@ public sealed class SpeechOptions(JsonObject body, JsonObject irodori, JsonObjec
     public void ApplySampling(SamplingRequest req, double speed)
     {
         if (NonEmptyString("caption") is string caption) req.Caption = caption;
+        // v5 models (Irodori-TTS v5 server): separate voice / style captions, tag guidance.
+        if (NonEmptyString("voice_caption") is string voiceCaption) req.VoiceCaption = voiceCaption;
+        if (NonEmptyString("style_caption") is string styleCaption) req.StyleCaption = styleCaption;
+        if (Int("max_voice_len") is int maxVoice) req.MaxVoiceLen = maxVoice;
+        if (Int("max_style_len") is int maxStyle) req.MaxStyleLen = maxStyle;
+        if (Double("cfg_scale_voice") is double cfgVoice) req.CfgScaleVoice = cfgVoice;
+        if (Double("cfg_scale_style") is double cfgStyle) req.CfgScaleStyle = cfgStyle;
+        if (Double("cfg_scale_tag") is double cfgTag) req.CfgScaleTag = cfgTag;
+        if (Double("cfg_min_t_voice") is double minTVoice) req.CfgMinTVoice = minTVoice;
+        if (Double("cfg_min_t_style") is double minTStyle) req.CfgMinTStyle = minTStyle;
+        if (Double("cfg_min_t_tag") is double minTTag) req.CfgMinTTag = minTTag;
 
         if (TryGetExplicit("ref_normalize_db", out var normalize)) req.RefNormalizeDb = ToDouble(normalize, "ref_normalize_db");
         if (Bool("ref_ensure_max") is bool ensureMax) req.RefEnsureMax = ensureMax;

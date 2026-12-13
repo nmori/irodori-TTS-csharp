@@ -9,12 +9,16 @@
     <Description>C# (TorchSharp) port of Irodori-TTS inference.</Description>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591;CS1573</NoWarn>
+    <!-- Codec/SnakeCpu.cs reads and writes CPU tensors through their data pointers. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
     <!-- Managed TorchSharp API only. The host application chooses the native backend
          (TorchSharp-cpu / TorchSharp-cuda-windows / TorchSharp-cuda-linux). -->
     <PackageReference Include="TorchSharp" Version="0.107.0" />
+    <!-- TensorPrimitives (SIMD sin etc.) for the fused Snake activation on the CPU. -->
+    <PackageReference Include="System.Numerics.Tensors" Version="10.0.1" />
   </ItemGroup>
 
   <ItemGroup>

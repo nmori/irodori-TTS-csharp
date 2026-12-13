@@ -50,6 +50,14 @@
     <EmbeddedResource Include="Studio.html" LogicalName="Studio.html" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- VOICEVOX engine manifest and its assets (for-voicevox/), served by GET /engine_manifest in VOICEVOX mode. -->
+    <EmbeddedResource Include="..\..\for-voicevox\engine_manifest.json" LogicalName="voicevox/engine_manifest.json" />
+    <EmbeddedResource Include="..\..\for-voicevox\engine_manifest_assets\icon.png" LogicalName="voicevox/icon.png" />
+    <EmbeddedResource Include="..\..\for-voicevox\engine_manifest_assets\terms_of_service.md" LogicalName="voicevox/terms_of_service.md" />
+    <EmbeddedResource Include="..\..\for-voicevox\engine_manifest_assets\update_infos.json" LogicalName="voicevox/update_infos.json" />
+  </ItemGroup>
+
   <ItemGroup Condition="'$(TorchBackend)' == 'cpu'">
     <PackageReference Include="TorchSharp-cpu" Version="0.107.0" />
   </ItemGroup>

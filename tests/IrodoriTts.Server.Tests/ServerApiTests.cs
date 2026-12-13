@@ -8,7 +8,7 @@ namespace IrodoriTts.Server.Tests;
 
 /// <summary>
 /// HTTP API tests against <see cref="ServerApp"/> with a fake engine (no model, no GPU).
-/// Covers the Irodori-TTS-Server compatible surface used by Speech.dll's IrodoriTTSController.
+/// Covers the Irodori-TTS-Server compatible surface that HTTP clients of the server rely on.
 /// </summary>
 public class ServerApiTests
 {
