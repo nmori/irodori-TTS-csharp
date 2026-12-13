@@ -28,9 +28,10 @@ pwsh for-voicevox\build-vvpp.ps1        # → out\voicevox\Irodori-TTS-<版>.vvp
 
 ## 入れる・使う
 
-1. VOICEVOX（0.14 以降）を起動し、`.vvpp` をダブルクリックするか、「設定 → エンジン → 追加 → VVPP ファイル」で読み込みます
-2. VOICEVOX を再起動すると、話者一覧に「女声1〜6」「男声1〜4」が加わります（声フォルダの声。下記）
-3. 1 つの声に、使うモデルの違う 3 つのスタイルがあります
+1. VOICEVOX（0.14 以降）の「設定 → オプション → 高度な設定」で「マルチエンジン機能」をオンにします（既定はオフで、オフのままでは VVPP を入れられません）
+2. `.vvpp` をダブルクリックするか、「エンジン → マルチエンジンの管理 → 追加 → VVPP ファイル」で読み込みます
+3. VOICEVOX を再起動すると、話者一覧に「女声1〜6」「男声1〜4」が加わります（声フォルダの声。下記）
+4. 1 つの声に、使うモデルの違う 3 つのスタイルがあります
 
 | スタイル | モデル | 読み込み | 向いていること |
 | --- | --- | --- | --- |
@@ -40,7 +41,7 @@ pwsh for-voicevox\build-vvpp.ps1        # → out\voicevox\Irodori-TTS-<版>.vvp
 
 - 初回は v4 のモデル（約 3 GB）とコーデック（約 430 MB）をダウンロードします。エンジンは先にポートを開けて VOICEVOX に応答し、
   モデルは裏で読み込みます。最初の音声だけ、読み込みが終わるまで待ちます（VOICEVOX は約 100 秒でエンジンの起動を諦めるため）
-- **CPU / GPU モード**は VOICEVOX の「設定 → エンジン」で切り替えます（VOICEVOX は GPU モードのとき `--use_gpu` を付けて起動します）。
+- **CPU / GPU モード**は VOICEVOX の「設定 → オプション → エンジン」のエンジンモードで切り替えます（VOICEVOX は GPU モードのとき `--use_gpu` を付けて起動します）。
   - CPU モード（VOICEVOX の既定）: CPU だけで動き、v4 は MeanFlow 版（4 ステップ）を使います。何もダウンロードしません（GPU 用のもの）
   - GPU モード: サーバー単体と同じ自動選択です。NVIDIA の GPU では初回に CUDA 版の LibTorch（約 2.7 GB）を取得し、
     AMD / Intel Arc などの単体 GPU では ONNX 版のモデル（約 3 GB）を取得して WebGPU で動かします（v5 は TorchSharp のみ）
@@ -53,7 +54,7 @@ pwsh for-voicevox\build-vvpp.ps1        # → out\voicevox\Irodori-TTS-<版>.vvp
 - 声は `%LOCALAPPDATA%\IrodoriTts\voicevox-voices`（環境変数 `IRODORI_TTS_CACHE` があれば `%IRODORI_TTS_CACHE%\voicevox-voices`）にあります。
   エンジンのフォルダは VOICEVOX がエンジンを更新するときに置き換えるため、その外に置いています。
   初回の起動時に、VVPP に入っている `voices\` のプリセットの声を写します
-- 声を足す: そのフォルダに WAV（数秒〜30 秒、雑音の少ない 1 人の声）を置いて、VOICEVOX の「エンジン → 再起動」。
+- 声を足す: そのフォルダに WAV（数秒〜30 秒、雑音の少ない 1 人の声）を置いて、VOICEVOX の「エンジン → Irodori-TTS → 再起動」。
   ファイル名が話者名です。`voices.json` で複数のクリップをまとめる、`*.speaker.safetensors` を置く、などはサーバー単体と同じです
 - `声の名前.png` を同じフォルダに置くと、アイコンと立ち絵になります（ないときは声ごとに色の違うアイコンを作ります）
 - エンジンのフォルダの「キャラクター作成.cmd」で、ランダムな声を試聴し、気に入った声に名前を付けて保存できます
@@ -111,7 +112,7 @@ open("out.wav", "wb").write(wav)
 
 ## ライセンス・注意
 
-- 利用規約: [engine_manifest_assets/terms_of_service.md](engine_manifest_assets/terms_of_service.md)（VOICEVOX の「設定 → エンジン」にも出ます）
+- 利用規約: [engine_manifest_assets/terms_of_service.md](engine_manifest_assets/terms_of_service.md)（VOICEVOX の「ヘルプ → Irodori-TTS → エンジンの利用規約」にも出ます）
 - 同梱物のライセンスは VVPP の `license\`（`dependency_licenses.json` として VOICEVOX にも表示）
 - モデルの利用条件は各モデルカード（Aratako/Irodori-TTS-*、Aratako/Semantic-DACVAE-Japanese-32dim）に従ってください
 - 他人の声を本人の許可なく参照音声に使わないでください

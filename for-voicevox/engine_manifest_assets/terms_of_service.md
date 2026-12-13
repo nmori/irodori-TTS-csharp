@@ -8,7 +8,7 @@ VOICEVOX 公式のエンジンではありません。このエンジンにつ�
 
 - Irodori-TTS-csharp: MIT License
 - 同梱しているライブラリ（TorchSharp、LibTorch、ONNX Runtime ほか）のライセンスは、
-  VOICEVOX の「設定 → エンジン」に表示される「依存ライブラリのライセンス」と、エンジンのフォルダの `license\` にあります。
+  VOICEVOX の「ヘルプ → Irodori-TTS → ライセンス情報」と、エンジンのフォルダの `license\` にあります。
 
 ## モデル
 

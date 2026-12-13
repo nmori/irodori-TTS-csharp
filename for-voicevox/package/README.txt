@@ -12,14 +12,14 @@ https://github.com/nmori/irodori-TTS-csharp
     v5       Irodori-TTS v5（最初に使うときにダウンロード。読みの正確さ・声の再現が最も良い）
     v5 高速  Irodori-TTS v5 MeanFlow 版（最初に使うときにダウンロード。v5 より速い）
 - 初回はモデルのダウンロード（v4 で約 3 GB）があるため、最初の音声まで数分かかります。
-- GPU を使うには、VOICEVOX の「設定 → エンジン」でこのエンジンを GPU モードにします。
+- GPU を使うには、VOICEVOX の「設定 → オプション → エンジン」で、エンジンに Irodori-TTS を選び、エンジンモードを GPU にします。
   NVIDIA の GPU では、初回に CUDA 版の LibTorch（約 2.7 GB）を取得します。
 
 声（キャラクター）
 - 声は %LOCALAPPDATA%\IrodoriTts\voicevox-voices にあります（環境変数 IRODORI_TTS_CACHE を設定したときはその下）。
   初回の起動時に、このフォルダの voices\ にあるプリセットの声を写します。
 - 声を足すには、そのフォルダに WAV ファイル（数秒〜30 秒、雑音の少ない 1 人の声）を置き、
-  VOICEVOX の「エンジン → 再起動」をします。ファイル名が話者名になります。
+  VOICEVOX の「エンジン → Irodori-TTS → 再起動」をします。ファイル名が話者名になります。
 - 同じフォルダに「声の名前.png」を置くと、話者のアイコンと立ち絵になります。
 - 「キャラクター作成.cmd」で、ランダムな声を試聴して気に入った声を保存できます。
 
