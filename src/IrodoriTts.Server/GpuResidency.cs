@@ -81,6 +81,8 @@ public sealed class GpuResidency(long? budgetBytes, long workspaceBytes, Action<
         lock (_gate)
         {
             if (BudgetBytes is not long budget || model.Engine is null || model.MemorySaving) return;
+            // Already as small as it gets (e.g. started in bf16): loading it again would only repeat the load.
+            if (model.Bytes(true) >= model.Bytes(false)) return;
             long need = SharedBytes + WorkspaceBytes + model.Bytes(false)
                 + _models.Where(m => m != model && m.Engine is not null).Sum(m => m.Bytes(m.MemorySaving));
             if (need <= budget) return;

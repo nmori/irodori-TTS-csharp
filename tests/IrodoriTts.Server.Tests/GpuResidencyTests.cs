@@ -165,6 +165,18 @@ public class GpuResidencyTests
     }
 
     [Fact]
+    public void MainAlreadyInBf16_IsNotLoadedAgain()
+    {
+        // Started with --model-precision bf16: the memory-saving form is no smaller, so reloading would gain nothing.
+        var events = new List<string>();
+        var gpu = new GpuResidency(2000 * MB, 1500 * MB, _ => { }) { SharedBytes = 300 * MB };
+        var main = Model(gpu, "main", 1500, 1500, events, loaded: true);
+        main.FitToBudget();
+        Assert.Empty(events);
+        Assert.True(main.IsLoaded);
+    }
+
+    [Fact]
     public async Task LoadEndpoint_PutsAModelTakenOffTheGpuBack()
     {
         var (_, main, v5, _) = Setup(budgetMb: 4000);
