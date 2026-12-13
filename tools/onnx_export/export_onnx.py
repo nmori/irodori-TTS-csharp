@@ -14,6 +14,8 @@ Output directory layout (what IrodoriTts.Onnx expects):
     duration.onnx                duration predictor                                   (fp32)
     dit_context.onnx             per-layer conditioning K/V of the DiT, once per request (same precision as dit_step_kv)
     dit_step_kv.onnx             one velocity evaluation over those K/V  (fp32 for MeanFlow, fp16 for RF by default)
+    dit_context_int8.onnx        the same two graphs with int8 weights (per output channel) and inputs quantized
+    dit_step_kv_int8.onnx        per call, used on the CPU                     (unless --no-dit-int8)
     dit_step.onnx                legacy single-graph step (only with --legacy-dit-step)
     dacvae_encoder.onnx          waveform -> posterior-mean latent                    (fp32)
     dacvae_decoder.onnx          latent -> waveform                                   (fp32)
@@ -147,9 +149,11 @@ def main() -> None:
                     help="Also export dit_step.onnx (projects the context K/V in every step; for older runtimes)")
     ap.add_argument("--no-decoder-fp16", action="store_true",
                     help="Do not export dacvae_decoder_fp16.onnx (the fp16 decoder the runtime prefers on WebGPU)")
+    ap.add_argument("--no-dit-int8", action="store_true",
+                    help="Do not export dit_context_int8.onnx / dit_step_kv_int8.onnx (the int8 DiT the runtime prefers on the CPU)")
     ap.add_argument("--opset", type=int, default=20)
     ap.add_argument("--only", nargs="*", default=None,
-                    help="Export only these graphs (text_encoder speaker_encoder duration dit_context dit_step_kv dit_step dacvae_decoder dacvae_decoder_fp16 dacvae_encoder)")
+                    help="Export only these graphs (text_encoder speaker_encoder duration dit_context dit_step_kv dit_step dacvae_decoder dacvae_decoder_fp16 dacvae_encoder); a DiT graph also selects its int8 twin")
     args = ap.parse_args()
     sys.path.insert(0, args.irodori_repo)
 
@@ -253,9 +257,9 @@ def main() -> None:
 
     model.pretrained_text_backbone.forward = backbone_forward
 
-    def export(module, inputs, names_in, names_out, dyn, name, check=None):
+    def export(module, inputs, names_in, names_out, dyn, name, check=None, selected=False):
         # --only dacvae_decoder also selects its fp16 twin.
-        if args.only and name not in args.only and not (name == "dacvae_decoder_fp16" and "dacvae_decoder" in args.only):
+        if not selected and args.only and name not in args.only and not (name == "dacvae_decoder_fp16" and "dacvae_decoder" in args.only):
             return None
         t0 = time.time()
         with torch.inference_mode():
@@ -278,6 +282,27 @@ def main() -> None:
         n_patched = patch_bool_ops(out / f"{name}.onnx")
         print(f"[export] {name}.onnx ({time.time() - t0:.0f}s, bool-op patches: {n_patched})", flush=True)
         return ref
+
+    def quantize_int8(src, dst):
+        # Dynamic quantization: int8 weights with a scale per output channel, each MatMul's input quantized per
+        # call (MatMulInteger, which runs on AVX-VNNI / AVX512-VNNI). Only products with a weight are quantized;
+        # the attention's products stay float32. The exporter's value_info trips the quantizer's shape inference
+        # ("Inferred shape and existing shape differ"), so it is dropped from the copy that is quantized.
+        import onnx
+        from onnxruntime.quantization import QuantType, quantize_dynamic
+        t0 = time.time()
+        graph = onnx.load(str(out / f"{src}.onnx"), load_external_data=False)
+        del graph.graph.value_info[:]
+        stripped = out / f"{src}.noshape.onnx"  # next to {src}.onnx.data, which it still points to
+        onnx.save(graph, str(stripped))
+        try:
+            for stale in (out / f"{dst}.onnx", out / f"{dst}.onnx.data"):
+                stale.unlink(missing_ok=True)
+            quantize_dynamic(str(stripped), str(out / f"{dst}.onnx"), per_channel=True, weight_type=QuantType.QInt8,
+                             op_types_to_quantize=["MatMul", "Gemm"], use_external_data_format=True)
+        finally:
+            stripped.unlink(missing_ok=True)
+        print(f"[export] {dst}.onnx ({time.time() - t0:.0f}s, from {src}.onnx)", flush=True)
 
     D = torch.export.Dim
     B = D("batch", min=1, max=64)
@@ -499,6 +524,26 @@ def main() -> None:
         step_dyn["delta_t"] = {0: B}
     export(DiTStepKV().eval(), tuple(step_in), step_names, ["v"], step_dyn, "dit_step_kv")
     model.float()
+    if not args.no_dit_int8:
+        # Quantized from float32 graphs: an fp16 DiT (RF by default) is exported again in float32 for it.
+        for name in ("dit_context", "dit_step_kv"):
+            if args.only and name not in args.only:
+                continue
+            src = name
+            if dit_dtype != torch.float32:
+                src = f"{name}_fp32tmp"
+                f32 = lambda xs: tuple(x.float() if torch.is_tensor(x) and x.is_floating_point() else x for x in xs)
+                if name == "dit_context":
+                    export(DiTContext().eval(), f32(ctx_in), ["text_state", "speaker_state", "caption_state", "speaker_kv_scale"],
+                           ["k_context", "v_context"],
+                           {"text_state": {0: B, 1: T3}, "speaker_state": {0: B, 1: S3}, "caption_state": {0: B, 1: C3},
+                            "speaker_kv_scale": None}, src, selected=True)
+                else:
+                    export(DiTStepKV().eval(), f32(step_in), step_names, ["v"], step_dyn, src, selected=True)
+            quantize_int8(src, f"{name}_int8")
+            if src != name:
+                for tmp in (out / f"{src}.onnx", out / f"{src}.onnx.data"):
+                    tmp.unlink(missing_ok=True)
 
     # ---------------------------------------------------------------- DACVAE
     import dacvae.nn.layers as L

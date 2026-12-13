@@ -21,7 +21,7 @@ python export_onnx.py --irodori-repo /path/to/Irodori-TTS \
 
 - 対応: v4 系（事前学習テキストエンコーダ = ModernBERT を使うチェックポイント）。通常版・MeanFlow 版の両方
 - `--dit-precision auto`（既定）: MeanFlow 版は fp32（Python と実質一致）、通常版は fp16（40 ステップを高速化）
-- `--only dit_context dit_step_kv ...` で一部だけ書き出し直せます
+- `--only dit_context dit_step_kv ...` で一部だけ書き出し直せます（DiT を選ぶと int8 版も書き出し直します）
 - `--legacy-dit-step` で以前の `dit_step.onnx`（文脈の K/V を毎ステップ計算する 1 ファイル版）も書き出します。
   今のランタイムは `dit_context.onnx` があればそちらを使い、なければ `dit_step.onnx` を使います
 - `dit_step_kv.onnx` は書き出し時に、元の `forward_with_encoded_conditions` と同じ結果になるかを確かめます（`[check]`）
@@ -41,6 +41,7 @@ python export_onnx.py --irodori-repo /path/to/Irodori-TTS \
 | `dit_step_kv.onnx` | DiT の 1 ステップ（速度予測）。文脈の K/V を入力に取る |
 | `dacvae_encoder.onnx` / `dacvae_decoder.onnx` | コーデック |
 | `dacvae_decoder_fp16.onnx` | デコーダーの fp16 版（入出力は float32）。WebGPU で使う。`--no-decoder-fp16` で書き出さない |
+| `dit_context_int8.onnx` / `dit_step_kv_int8.onnx` | DiT の int8 版（重みは出力チャンネルごとのスケールで int8、入力は呼び出しごとに量子化）。CPU で使う。fp32 から作る（通常版の fp16 の DiT は fp32 で書き出し直してから量子化）。`--no-dit-int8` で書き出さない |
 
 ## WebGPU 対策として行っている書き換え
 

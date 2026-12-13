@@ -30,7 +30,10 @@ public sealed class RuntimeOptions
     /// </summary>
     public string ModelPrecision { get; init; } = "fp32";
     public string CodecDevice { get; init; } = "cpu";
-    /// <summary>"fp32" or "bf16" (bf16 requires CUDA). The codec's convolutions use TF32 on the GPU either way (cuDNN default).</summary>
+    /// <summary>
+    /// "fp32", "bf16" (requires CUDA) or "int8" (the CPU only: <see cref="DacVaeCodec.UseInt8Decoder"/>, fp32 on a CPU
+    /// without AVX-VNNI). The codec's convolutions use TF32 on the GPU either way (cuDNN default).
+    /// </summary>
     public string CodecPrecision { get; init; } = "fp32";
     /// <summary>Where encoded reference clips are kept across runs (null: memory only).</summary>
     public string? ReferenceCacheDirectory { get; init; } = ReferenceLatentCache.DefaultDirectory;
@@ -42,10 +45,14 @@ public sealed class RuntimeOptions
     public DacVaeCodec? SharedCodec { get; init; }
 
     /// <summary>The shared codec when it fits, else the codec loaded from <see cref="CodecWeights"/>.</summary>
-    internal DacVaeCodec LoadCodec(Device codecDevice, ScalarType codecDType) =>
-        SharedCodec is { } shared && shared.Matches(codecDevice, codecDType)
-            ? shared.Share()
-            : DacVaeCodec.Load(CodecWeights, codecDevice, codecDType);
+    internal DacVaeCodec LoadCodec(Device codecDevice, ScalarType codecDType)
+    {
+        bool int8 = InferenceRuntime.IsInt8(CodecPrecision) && Int8Conv1d.Accelerated;
+        if (SharedCodec is { } shared && shared.Matches(codecDevice, codecDType, int8)) return shared.Share();
+        var codec = DacVaeCodec.Load(CodecWeights, codecDevice, codecDType);
+        if (int8) codec.UseInt8Decoder();
+        return codec;
+    }
 }
 
 /// <summary>
@@ -104,22 +111,29 @@ public sealed class InferenceRuntime : IDisposable
                 if (device.type != DeviceType.CUDA) throw new ArgumentException("precision='bf16' currently requires a CUDA device.");
                 return ScalarType.BFloat16;
             default:
-                throw new ArgumentException($"Unsupported precision {precision}. Expected fp32, tf32 or bf16.");
+                throw new ArgumentException($"Unsupported precision {precision}. Expected fp32, tf32 or bf16 (and int8 for the codec).");
         }
     }
 
     /// <summary>
-    /// Codec precision: fp32 or bf16. tf32 is refused: the codec's convolutions already use TF32 on the GPU
-    /// (cuDNN default), so it would mean the same as fp32.
+    /// Codec precision: fp32, bf16 or int8 (the CPU only; its weights stay float32 for the encoder). tf32 is refused:
+    /// the codec's convolutions already use TF32 on the GPU (cuDNN default), so it would mean the same as fp32.
     /// </summary>
     public static ScalarType ResolveCodecDType(string precision, Device device)
     {
+        if (IsInt8(precision))
+        {
+            if (device.type != DeviceType.CPU) throw new ArgumentException("codec_precision='int8' runs on the CPU only.");
+            return ScalarType.Float32;
+        }
         if (IsTf32(precision))
         {
             throw new ArgumentException("codec_precision='tf32' is not needed: the codec's convolutions already use TF32 on the GPU. Use fp32 or bf16.");
         }
         return ResolveDType(precision, device);
     }
+
+    internal static bool IsInt8(string precision) => precision.Trim().Equals("int8", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsTf32(string precision) => precision.Trim().Equals("tf32", StringComparison.OrdinalIgnoreCase);
 

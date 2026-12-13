@@ -1,0 +1,117 @@
+using IrodoriTts.Codec;
+using TorchSharp;
+
+namespace IrodoriTts.Tests;
+
+/// <summary>The int8 decoder's kernels and its distance from the float32 decoder.</summary>
+[Collection(HeavyModelCollection.Name)]
+public class Int8CodecTests
+{
+    private static float[] Random(int n, int seed, float scale = 1f)
+    {
+        var rng = new System.Random(seed);
+        return Enumerable.Range(0, n).Select(_ => (float)(rng.NextDouble() * 2 - 1) * scale).ToArray();
+    }
+
+    private static QuantizedRows Rows(float[] x, int channels, int length, int planes = 1)
+    {
+        var q = new QuantizedRows();
+        q.Reset(channels, length, planes);
+        var residual = new float[channels];
+        for (int t = 0; t < length; t++)
+        {
+            var row = x.AsSpan(t * channels, channels);
+            q.SetRow(t, row, row.ToArray().Max(MathF.Abs), residual);
+        }
+        return q;
+    }
+
+    // 50 output rows: 8 tiles of 6 and 2 rows left for the one-row tile.
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 1)]
+    [InlineData(true, 2)]
+    public void VnniTilesMatchThePlainKernelBitForBit(bool accumulate, int planes)
+    {
+        Assert.SkipUnless(Int8Conv1d.Accelerated, "This CPU has no AVX-VNNI.");
+        int ci = 64, co = 32, k = 7, dil = 3, len = 50;
+        var conv = new Int8Conv1d(Random(co * ci * k, 1, 0.1f), Random(co, 2), co, ci, k, dil, 3 * dil, 3 * dil);
+        var x = Rows(Random(len * ci, 3), ci, len, planes);
+        var start = Random(len * co, 4);
+        var vnni = (float[])start.Clone();
+        var plain = (float[])start.Clone();
+        conv.Run(x, vnni, 0, accumulate);
+        conv.Run(x, plain, 0, accumulate, plain: true);
+        Assert.Equal(plain, vnni);
+    }
+
+    [Theory]
+    [InlineData(1, 35)]
+    [InlineData(2, 40)]  // the weights' rounding is then most of the error
+    public void PlainKernelStaysCloseToTheFloatConvolution(int planes, double minSnr)
+    {
+        int ci = 64, co = 32, k = 7, dil = 2, len = 40, pad = 3 * dil;
+        var w = Random(co * ci * k, 5, 0.1f);
+        var bias = Random(co, 6, 0.1f);
+        var xf = Random(len * ci, 7);
+        var conv = new Int8Conv1d(w, bias, co, ci, k, dil, pad, pad);
+        var got = new float[len * co];
+        conv.Run(Rows(xf, ci, len, planes), got, 0, accumulate: false, plain: true);
+        double signal = 0, error = 0;
+        for (int t = 0; t < len; t++)
+        {
+            for (int o = 0; o < co; o++)
+            {
+                double r = bias[o];
+                for (int tap = 0; tap < k; tap++)
+                {
+                    int s = t - pad + tap * dil;
+                    if (s < 0 || s >= len) continue;
+                    for (int c = 0; c < ci; c++) r += w[(o * ci + c) * k + tap] * xf[s * ci + c];
+                }
+                signal += r * r;
+                error += (r - got[t * co + o]) * (r - got[t * co + o]);
+            }
+        }
+        double snr = 10 * Math.Log10(signal / error);
+        Assert.True(snr > minSnr, $"SNR {snr:F1} dB");
+    }
+
+    [Fact]
+    public unsafe void VectorQuantizationMatchesTheScalarRounding()
+    {
+        // 32 values through the vector path, 8 through the scalar tail; halves land on ties (round to even).
+        var v = Random(40, 8, 3f);
+        v[0] = 0.5f * 3f / 127f;
+        v[1] = 1.5f * 3f / 127f;
+        float max = v.Max(MathF.Abs);
+        var got = new byte[40];
+        float scale;
+        fixed (byte* p = got) QuantizedRows.QuantizeRow(v, max, p, out scale);
+        Assert.Equal(max / 127f, scale);
+        var want = v.Select(x => (byte)((int)MathF.Round(x * (127f / max)) + 128)).ToArray();
+        Assert.Equal(want, got);
+    }
+
+    [Fact]
+    public void Int8DecoderStaysCloseToTheFloatDecoder()
+    {
+        var weights = Environment.GetEnvironmentVariable("IRODORI_TEST_CODEC");
+        Assert.SkipWhen(string.IsNullOrEmpty(weights) || !File.Exists(weights), "Set IRODORI_TEST_CODEC to a DACVAE weights.pth.");
+        Assert.SkipUnless(Int8Conv1d.Accelerated, "This CPU has no AVX-VNNI.");
+
+        using var codec = DacVaeCodec.Load(weights!, torch.CPU);
+        codec.DecodeChunkFrames = 0;
+        // A latent of speech-like statistics: a tone encoded by the codec itself.
+        var tone = Enumerable.Range(0, 48000 * 3).Select(i => 0.3f * MathF.Sin(2 * MathF.PI * 220 * i / 48000f)
+            * (1 + 0.5f * MathF.Sin(2 * MathF.PI * 3 * i / 48000f))).ToArray();
+        using var latent = codec.EncodeWaveform(tone, 48000, -16.0, ensureMax: true);
+        using var reference = codec.DecodeLatent(latent, TestContext.Current.CancellationToken);
+        Assert.True(codec.UseInt8Decoder());
+        using var got = codec.DecodeLatent(latent, TestContext.Current.CancellationToken);
+        Assert.Equal(reference.shape, got.shape);
+        double snr = 10 * Math.Log10(reference.pow(2).sum().item<float>() / (reference - got).pow(2).sum().item<float>());
+        // 32 dB on a recorded voice (2026-12-14).
+        Assert.True(snr > 20, $"SNR {snr:F1} dB");
+    }
+}

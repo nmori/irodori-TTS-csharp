@@ -38,6 +38,15 @@ public sealed class OnnxRuntimeOptions
     /// </summary>
     public bool? DecoderFp16 { get; init; }
 
+    /// <summary>
+    /// Use <c>dit_context_int8.onnx</c> and <c>dit_step_kv_int8.onnx</c> when the folder has them: null (default) =
+    /// on the CPU only. Their weights are int8 and each product's input is quantized per call (MatMulInteger):
+    /// on a Core i7-13700H the 4 MeanFlow steps of 53 s of speech took 3.8 to 4.7 s instead of 8.6 s (2026-12-14).
+    /// The speech then differs from the float32 DiT's as another take of the same sentence does. WebGPU has no
+    /// kernel for them.
+    /// </summary>
+    public bool? DitInt8 { get; init; }
+
     /// <summary>Where encoded reference clips are kept across runs (null: memory only).</summary>
     public string? ReferenceCacheDirectory { get; init; } = ReferenceLatentCache.DefaultDirectory;
 
@@ -126,7 +135,14 @@ public sealed class OnnxInferenceRuntime : IDisposable
                 [Path.Combine(dir, "dacvae_encoder.onnx"), Path.Combine(dir, "dacvae_encoder.onnx.data")], $"onnx|{encDevice}"));
         // dit_context.onnx + dit_step_kv.onnx project the conditioning K/V once per request; older exports only
         // have dit_step.onnx, which projects them in every layer of every step.
-        if (File.Exists(Path.Combine(dir, "dit_context.onnx")))
+        bool int8 = (options.DitInt8 ?? options.Device == OnnxDevice.Cpu)
+            && File.Exists(Path.Combine(dir, "dit_context_int8.onnx")) && File.Exists(Path.Combine(dir, "dit_step_kv_int8.onnx"));
+        if (int8)
+        {
+            _ditContext = Open("dit_context_int8", options.Device);
+            _dit = Open("dit_step_kv_int8", options.Device);
+        }
+        else if (File.Exists(Path.Combine(dir, "dit_context.onnx")))
         {
             _ditContext = Open("dit_context", options.Device);
             _dit = Open("dit_step_kv", options.Device);
@@ -135,6 +151,8 @@ public sealed class OnnxInferenceRuntime : IDisposable
         {
             _dit = Open("dit_step", options.Device);
         }
+        DitPrecision = int8 ? "int8" : json["dit_precision"]?.GetValue<string>() ?? "fp32";
+        DecodeChunkFrames = options.Device == OnnxDevice.Cpu ? Codec.DacVaeCodec.CpuDecodeChunkFrames : 100;
         bool fp16 = (options.DecoderFp16 ?? options.Device == OnnxDevice.WebGpu) && File.Exists(Path.Combine(dir, "dacvae_decoder_fp16.onnx"));
         _decoder = Open(fp16 ? "dacvae_decoder_fp16" : "dacvae_decoder", options.Device);
         DecoderPrecision = fp16 ? "fp16" : "fp32";
@@ -153,6 +171,9 @@ public sealed class OnnxInferenceRuntime : IDisposable
 
     /// <summary>"fp16" when <c>dacvae_decoder_fp16.onnx</c> is in use, otherwise "fp32".</summary>
     public string DecoderPrecision { get; }
+
+    /// <summary>"int8" when the int8 DiT graphs are in use, otherwise the precision they were exported in.</summary>
+    public string DitPrecision { get; }
 
     /// <summary>Name of the GPU used for the heavy sessions (null on CPU).</summary>
     public string? AdapterDescription { get; }
@@ -527,7 +548,7 @@ public sealed class OnnxInferenceRuntime : IDisposable
     }
 
     /// <summary>Latent frames decoded per pass; see <see cref="Codec.DacVaeCodec.DecodeChunkFrames"/>.</summary>
-    public int DecodeChunkFrames { get; set; } = 100;
+    public int DecodeChunkFrames { get; set; }
 
     /// <summary>Context frames decoded on each side of a chunk and dropped; see <see cref="Codec.DacVaeCodec.DecodeContextFrames"/>.</summary>
     public int DecodeContextFrames { get; set; } = 8;

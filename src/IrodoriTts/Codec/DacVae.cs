@@ -96,6 +96,9 @@ public sealed class Snake1d : nn.Module<Tensor, Tensor>
         return y.reshape(shape);
     }
 
+    /// <summary>alpha, one float per channel.</summary>
+    internal float[] AlphaCpu() => alpha.detach().to(ScalarType.Float32).cpu().contiguous().data<float>().ToArray();
+
     /// <summary>Drop the cached 1/alpha (call after reloading parameters).</summary>
     public void ResetCache()
     {
@@ -150,6 +153,16 @@ public abstract class NormConvBase : nn.Module<Tensor, Tensor>
         return _folded;
     }
 
+    /// <summary>The effective weight as float32 on the CPU, in the tensor's layout, and its shape.</summary>
+    internal float[] WeightCpu(out long[] shape)
+    {
+        var w = EffectiveWeight();
+        shape = w.shape;
+        return w.detach().to(ScalarType.Float32).cpu().contiguous().data<float>().ToArray();
+    }
+
+    internal float[] BiasCpu() => bias!.detach().to(ScalarType.Float32).cpu().contiguous().data<float>().ToArray();
+
     /// <summary>Drop the cached folded weight (call after reloading parameters).</summary>
     public void ResetCache()
     {
@@ -176,6 +189,11 @@ public sealed class NormConv1d : NormConvBase
         _padding = autoPad ? 0 : (kernel - stride) * dilation / 2;
         RegisterComponents();
     }
+
+    internal int Dilation => _dilation;
+    internal int Stride => _stride;
+    /// <summary>Zero padding on each side (only without auto padding).</summary>
+    internal int Padding => _autoPad ? throw new NotSupportedException("auto padding") : _padding;
 
     private Tensor Pad(Tensor x)
     {
@@ -216,6 +234,10 @@ public sealed class NormConvTranspose1d : NormConvBase
         RegisterComponents();
     }
 
+    internal int Stride => _stride;
+    internal int Padding => _padding;
+    internal int OutputPadding => _outputPadding;
+
     public override Tensor forward(Tensor x) =>
         F.conv_transpose1d(x, EffectiveWeight(), bias, stride: _stride, padding: _padding, output_padding: _outputPadding);
 }
@@ -233,6 +255,16 @@ public sealed class ResidualUnit : nn.Module<Tensor, Tensor>
             new Snake1d(dim),
             new NormConv1d(dim, dim, 1));
         RegisterComponents();
+    }
+
+    /// <summary>Snake, conv(k, dilation), Snake, conv(1).</summary>
+    internal (Snake1d Snake1, NormConv1d Conv1, Snake1d Snake2, NormConv1d Conv2) Parts
+    {
+        get
+        {
+            var c = block.children().ToList();
+            return ((Snake1d)c[0], (NormConv1d)c[1], (Snake1d)c[2], (NormConv1d)c[3]);
+        }
     }
 
     public override Tensor forward(Tensor x)
@@ -313,6 +345,10 @@ public sealed class DecoderBlock : nn.Module<Tensor, Tensor>
         RegisterComponents();
     }
 
+    internal Snake1d Snake => (Snake1d)block[0];
+    internal NormConvTranspose1d Upsample => (NormConvTranspose1d)block[1];
+    internal ResidualUnit[] Units => [(ResidualUnit)block[4], (ResidualUnit)block[5], (ResidualUnit)block[8]];
+
     public override Tensor forward(Tensor x)
     {
         return LayerRunner.Run(MainPath.Select(i => block[i]), x);
@@ -335,6 +371,8 @@ public sealed class WatermarkEncoderBlock : nn.Module<Tensor, Tensor>
         RegisterComponents();
     }
 
+    internal (Snake1d Snake, NormConv1d Conv) Parts => ((Snake1d)pre[0], (NormConv1d)pre[1]);
+
     public override Tensor forward(Tensor x)
     {
         var h = LayerRunner.Run(new[] { pre[0], pre[1] }, x);
@@ -353,6 +391,8 @@ public sealed class Watermarker : nn.Module<Tensor, Tensor>
         encoder_block = new WatermarkEncoderBlock(dim);
         RegisterComponents();
     }
+
+    internal WatermarkEncoderBlock Block => encoder_block;
 
     public override Tensor forward(Tensor x) => encoder_block.forward(x);
 }
@@ -377,6 +417,12 @@ public sealed class Decoder : nn.Module<Tensor, Tensor>
         RegisterComponents();
     }
 
+    /// <summary>The input conv and the decoder blocks, in order.</summary>
+    internal (NormConv1d Input, DecoderBlock[] Blocks) Layers =>
+        ((NormConv1d)model[0], model.Skip(1).Cast<DecoderBlock>().ToArray());
+
+    internal WatermarkEncoderBlock Output => wm_model.Block;
+
     public override Tensor forward(Tensor x)
     {
         return LayerRunner.Run(model.Append(wm_model), x);
@@ -398,6 +444,8 @@ public sealed class VaeBottleneck : nn.Module
     public Tensor Mean(Tensor z) => in_proj.forward(z).chunk(2, 1)[0];
 
     public Tensor OutProj(Tensor latent) => out_proj.forward(latent);
+
+    internal NormConv1d OutProjConv => out_proj;
 }
 
 /// <summary>DACVAE codec (encoder → VAE bottleneck → decoder), inference only.</summary>
@@ -429,6 +477,9 @@ public sealed class DacVaeModel : nn.Module
 
     /// <summary>(B, 1, T) waveform → (B, D_latent, T/hop) posterior mean.</summary>
     public Tensor EncodeMean(Tensor wav) => quantizer.Mean(encoder.forward(PadToHop(wav)));
+
+    internal VaeBottleneck Bottleneck => quantizer;
+    internal Decoder DecoderModule => decoder;
 
     /// <summary>(B, D_latent, T) latent → (B, 1, T*hop) waveform.</summary>
     public Tensor Decode(Tensor latent) => decoder.forward(quantizer.OutProj(latent));

@@ -513,7 +513,7 @@ internal static class Args
           --gpu-memory-mb <MB>       Memory the models may use (default: what is free before the server loads them)
           --gpu-workspace-mb <MB>    Working memory of one synthesis, default 1536
         Engine (same as the irodori-tts CLI):
-          --backend auto|torch|onnx  --onnx-dir <DIR>  --onnx-device webgpu|cpu  --onnx-encoders-on-cpu  --onnx-decoder-fp32
+          --backend auto|torch|onnx  --onnx-dir <DIR>  --onnx-device webgpu|cpu  --onnx-encoders-on-cpu  --onnx-decoder-fp32  --onnx-dit-float
           --webgpu-power high-performance|low-power
           --checkpoint <PATH> | --hf-checkpoint <REPO>   --codec-weights <PATH> | --codec-repo <REPO>
           --model-device cpu|cuda  --model-precision fp32|tf32|bf16|auto (auto = fp32)  --codec-device <D>  --codec-precision <P>

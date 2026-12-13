@@ -227,7 +227,12 @@ internal sealed class TtsBackend(
             Codec = runtime.Codec,
         };
 
-        string Shared(IrodoriTts.Codec.DacVaeCodec codec) => ReferenceEquals(codec, sharedCodec) ? ", shared" : "";
+        string Shared(IrodoriTts.Codec.DacVaeCodec codec)
+        {
+            bool wantInt8 = plan.CodecPrecision.Trim().Equals("int8", StringComparison.OrdinalIgnoreCase);
+            if (wantInt8 && !codec.Int8) log("[backend] codec int8 needs AVX-VNNI, which this CPU lacks; the codec decodes in fp32");
+            return (codec.Int8 ? ", int8 decoder" : "") + (ReferenceEquals(codec, sharedCodec) ? ", shared" : "");
+        }
     }
 
     /// <summary>
@@ -257,8 +262,9 @@ internal sealed class TtsBackend(
             EncoderDevice = flag("onnx-encoders-on-cpu") ? OnnxDevice.Cpu : null,
             WebGpuPowerPreference = option("webgpu-power") ?? "high-performance",
             DecoderFp16 = flag("onnx-decoder-fp32") ? false : null,
+            DitInt8 = flag("onnx-dit-float") ? false : null,
         });
-        string desc = $"onnx ({device}{(onnx.AdapterDescription is string ad ? ": " + ad : "")}, decoder {onnx.DecoderPrecision})";
+        string desc = $"onnx ({device}{(onnx.AdapterDescription is string ad ? ": " + ad : "")}, DiT {onnx.DitPrecision}, decoder {onnx.DecoderPrecision})";
         log($"[load] {desc} done in {loadWatch.Elapsed.TotalSeconds:F1} s: {onnxDir}");
         return new TtsBackend(onnx.Synthesize, onnx, desc, onnx.ModelConfig.IsMeanFlow, supportsSpeakerEmbedding: true)
         {

@@ -249,8 +249,9 @@ VRAM が 6〜8 GB の GPU では `--model-precision bf16` を推奨します。
 | 合計 | 約 3.1 秒 | 約 1.2 秒 |
 | うちデコード | 約 0.9 秒 | 約 0.9 秒 |
 
-- 波形へのデコードは 4 秒（100 フレーム）ずつ、前後に 12 フレームを重ねて行います（`DacVaeCodec.DecodeChunkFrames` /
-  `DecodeContextFrames`）。一度にデコードすると、6 GB の GPU では 10 秒を超えたあたりで VRAM があふれ、約 10 倍遅くなっていました
+- 波形へのデコードは GPU では 4 秒（100 フレーム）ずつ、CPU では 10 秒（250 フレーム）ずつ、前後に 8 フレームを重ねて行います
+  （`DacVaeCodec.DecodeChunkFrames` / `DecodeContextFrames`。CPU は重ねる分の計算を減らすため長くしています。
+  i7-13700H で 53 秒分の文のデコードが 8〜9% 速くなりました）。一度にデコードすると、6 GB の GPU では 10 秒を超えたあたりで VRAM があふれ、約 10 倍遅くなっていました
   （17.5 秒の音声で 5〜6 秒）。区切ってデコードした結果は、一度にデコードした場合と最大 5e-4（ピーク 0.43 に対して）しか違いません
 - LibTorch の CPU スレッドは、仕事を待つ間に空回りせず休むように設定しています（`OMP_WAIT_POLICY=PASSIVE`、
   自分で設定した値があればそちらを使います）。GPU で合成中の CPU 使用率が 64% から 5% に下がり、CPU だけでも少し速くなります
@@ -277,6 +278,36 @@ VRAM が 6〜8 GB の GPU では `--model-precision bf16` を推奨します。
   指定の精度で確保したパラメーターへ safetensors から直接読み込みます（中間のバイト配列とコピーをなくした）。
   GPU + bf16 では、CPU 側で fp32 の重みを一度全部持つこともなくなりました（v4-Large で 13 GB → 6.6 GB）。
   meta デバイスの指定はスレッドごとなので（`Model/ModelInit.cs`）、別のスレッドの合成には影響しません
+
+### CPU での int8（`--codec-precision int8` と ONNX の int8 DiT）
+
+CPU で時間の大半を占める 2 か所を、8 ビットの整数の積で計算できます。音声は fp32 と少し変わります。
+i7-13700H（14 スレッド、AVX-VNNI）で、8 文（53 秒分の音声、参照音声あり）を合成した実測です（2026-12-14）。
+
+| | fp32 | int8 |
+| --- | --- | --- |
+| v5-Small-MF（TorchSharp）: デコード | 23.9〜24.0 秒 | **5.8〜6.0 秒**（`--codec-precision int8`） |
+| 同: 合計の RTFx（1 秒で何秒分の音声を作れるか） | 1.40 | **2.61** |
+| v4.1-Small-MF（ONNX / CPU）: サンプリング | 7.3〜7.7 秒 | **4.1 秒**（int8 の DiT） |
+| v4.1-Small（ONNX / CPU, RF 40 ステップ）: サンプリング | 144.8 秒（DiT fp16） | **69.0 秒** |
+
+- **`--codec-precision int8`**（TorchSharp、CPU のみ。`RuntimeOptions.CodecPrecision = "int8"`）: コーデックのデコーダーを、
+  LibTorch を使わない C# の実装（`Codec/Int8Decoder.cs`）で動かします。重みは出力チャンネルとタップごと、入力はフレームごとに
+  1 つのスケールで 8 ビットにし、AVX-VNNI（`vpdpbusd`）で整数のまま足し合わせます。Snake は次の畳み込みの入力の量子化と一度に、
+  残差の足し算は畳み込みの最後に行います。参照音声のエンコードは fp32 のままです
+  - fp32 のデコーダーとの差は SNR 約 32 dB です。最後のブロック（48 kHz、96 チャンネル）だけは入力を 2 段（約 16 ビット）で
+    表します。8 ビットでは、音声にほとんど成分のない 16〜20 kHz に量子化の雑音が乗り、fp32 より 4〜7 dB 大きくなっていました
+    （2 段にすると +0.3 dB 以内）
+  - AVX-VNNI のない CPU（第 11 世代以前の Intel Core、Zen 4 以前の AMD など）では、ログに書いて fp32 でデコードします
+  - デコードを繰り返すあいだ、最長の文の大きさの作業領域（10 秒の区切りで約 0.5 GB）を持ち続けます
+- **int8 の DiT**（ONNX、CPU）: `export_onnx.py` が `dit_context_int8.onnx` と `dit_step_kv_int8.onnx` も書き出し（重みは int8、
+  入力は呼び出しごとに量子化）、CPU で実行するときはそれを使います（`--onnx-dit-float` / `OnnxRuntimeOptions.DitInt8 = false` で無効。
+  WebGPU では使いません）。アテンションの積は fp32 のままです。サンプリングの道筋が変わるので、同じ文の別のテイクのような音声になります。
+  以前に書き出したフォルダでは `export_onnx.py --only dit_context dit_step_kv` で書き出し直すと使えます
+
+参考にした [irodori-cpu](https://github.com/nyosegawa/irodori-cpu)（AVX-512 の C++ 実装）の記録でも、f32 のままでは CPU の
+積和の上限の 7〜8 割に達していて伸びしろが少なく、int8 で上限そのものを上げていました。この PC でも、LibTorch の fp32 の
+畳み込みは大きな行列積（455 GFLOPS）の 3〜8 割で動いており、書き方を変えるだけでは速くなりませんでした。
 
 ### そのほかの高速化
 
