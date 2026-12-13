@@ -318,6 +318,8 @@ irodori-tts-server --voices-dir D:\voices --model-precision bf16    # 既定で 
 - ほかのサイトのページからブラウザ経由で来た呼び出し（`Origin` がこのサーバー自身でないもの）は 403 で断ります。
   フォームや `text/plain` の送信は CORS の事前確認なしに届くため、それで合成やモデルの取得をさせないためです。
   ブラウザ以外のプログラム（`Origin` を付けない）と、サーバーが出すキャラクター作成画面はそのまま使えます
+- 受け付けるホスト名（`Host`）は IP アドレス、`localhost`、`--host` の名前、この PC の名前だけです（DNS rebinding 対策）。
+  ほかの名前（`tts.example.lan` など）で呼ぶときは `--allowed-hosts tts.example.lan`（`IRODORI_ALLOWED_HOSTS`、カンマ区切り、`*` で制限なし）で足してください
 - 参照音声の潜在表現はキャッシュします。起動後（GPU ではウォームアップの後）に声フォルダの全部の声を裏で 1 つずつ処理し、
   アップロードされた声もすぐ処理するので、どの声も最初のリクエストから速く返ります。
   キャッシュは `%LOCALAPPDATA%\IrodoriTts\reference-latents`（`IRODORI_TTS_CACHE` があればその下）にも保存し、

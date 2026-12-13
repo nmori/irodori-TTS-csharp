@@ -24,6 +24,13 @@ public sealed class ServerOptions
     public int Port { get; init; } = 8088;
     public string ModelName { get; init; } = "irodori-tts";
     public string? ApiKey { get; init; }
+
+    /// <summary>
+    /// Host names (the request's Host header) the server answers besides IP addresses, localhost, <see cref="Host"/>
+    /// and this PC's name; "*" answers any. Guards against DNS rebinding: a page whose own name was made to point at
+    /// this PC would otherwise be the server's "own" origin.
+    /// </summary>
+    public IReadOnlyList<string> AllowedHosts { get; init; } = [];
     public string? DefaultVoice { get; init; }
     public bool AllowNoRef { get; init; } = true;
     public string VoicesDir { get; init; } = "voices";
@@ -266,7 +273,26 @@ public static class ServerApp
     /// <summary>Longest accepted <c>input</c> (Irodori-TTS-Server: <c>max_length=4096</c>).</summary>
     public const int MaxInputChars = 4096;
 
-    /// <summary>Whether <paramref name="origin"/> is the origin of the server itself as the request addressed it.</summary>
+    /// <summary>
+    /// Whether the server answers a request addressed to <paramref name="host"/>: an IP address, localhost, the name it
+    /// listens on, this PC's name, or one of <see cref="ServerOptions.AllowedHosts"/>. Any other name can only come from
+    /// a name that someone made point at this PC (DNS rebinding), so a web page of that name cannot pass as the server's.
+    /// </summary>
+    internal static bool IsAllowedHost(HostString host, ServerOptions o)
+    {
+        if (!host.HasValue) return true;   // HTTP/1.0 without Host: not a browser
+        string name = host.Host.Trim('[', ']').TrimEnd('.');
+        if (System.Net.IPAddress.TryParse(name, out _)) return true;
+        bool Is(string other) => string.Equals(name, other, StringComparison.OrdinalIgnoreCase);
+        return Is("localhost") || name.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase)
+            || Is(o.Host) || Is(Environment.MachineName) || Is(Environment.MachineName + ".local")
+            || o.AllowedHosts.Any(h => h == "*" || Is(h));
+    }
+
+    /// <summary>
+    /// Whether <paramref name="origin"/> is the origin of the server itself as the request addressed it (the Host was
+    /// checked by <see cref="IsAllowedHost"/> first).
+    /// </summary>
     internal static bool IsSameOrigin(HttpRequest request, string origin) =>
         string.Equals(origin, $"{request.Scheme}://{request.Host.Value}", StringComparison.OrdinalIgnoreCase);
 
@@ -334,6 +360,17 @@ public static class ServerApp
                 o.Log($"[server] unhandled error: {ex}");
                 await Error(500, ex.Message, "server_error").ExecuteAsync(ctx);
             }
+        });
+
+        // Only names of this server (see IsAllowedHost): checked before the origin, which is compared with the Host.
+        app.Use(async (ctx, next) =>
+        {
+            if (!IsAllowedHost(ctx.Request.Host, o))
+            {
+                await Error(403, $"Host '{ctx.Request.Host}' is not allowed (add it with --allowed-hosts).", "permission_error").ExecuteAsync(ctx);
+                return;
+            }
+            await next(ctx);
         });
 
         // A web page on another site may not use this server through the visitor's browser. Browsers send Origin with
