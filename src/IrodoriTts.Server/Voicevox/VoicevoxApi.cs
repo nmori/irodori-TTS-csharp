@@ -1,0 +1,415 @@
+using System.Globalization;
+using System.IO.Compression;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using IrodoriTts.Audio;
+
+namespace IrodoriTts.Server.Voicevox;
+
+/// <summary>Settings of the VOICEVOX-compatible API (<c>--voicevox</c>).</summary>
+public sealed class VoicevoxOptions
+{
+    /// <summary>GET /version.</summary>
+    public string EngineVersion { get; init; } = "0.0.0";
+
+    /// <summary>Folder of the license texts listed in /engine_manifest's dependency_licenses.</summary>
+    public string LicenseDir { get; init; } = Path.Combine(AppContext.BaseDirectory, "license");
+
+    /// <summary>GET /supported_devices (<c>cpu</c>, <c>cuda</c>, <c>dml</c>).</summary>
+    public Func<JsonObject> SupportedDevices { get; init; } = () => new JsonObject { ["cpu"] = true, ["cuda"] = false, ["dml"] = false };
+}
+
+/// <summary>
+/// The part of the VOICEVOX ENGINE HTTP API that the VOICEVOX editor uses for talk (no singing, morphing, user
+/// dictionary or library management), on top of the same engines and voices folder as /v1/audio/speech:
+/// <list type="bullet">
+/// <item>each voice of the voices folder is a speaker, and each served model one of its styles;</item>
+/// <item>/audio_query carries the sentence in its accent phrases (see <see cref="VoicevoxText"/>);</item>
+/// <item>/synthesis reads it back, synthesizes it and applies speedScale, volumeScale, the leading and trailing
+///   silence, outputSamplingRate and outputStereo (pitch, intonation and per-mora edits are not supported, and the
+///   manifest says so, so the editor greys them out).</item>
+/// </list>
+/// </summary>
+internal static class VoicevoxApi
+{
+    /// <summary>The models' output rate, also the manifest's default_sampling_rate.</summary>
+    public const int SampleRate = 48000;
+
+    /// <summary>
+    /// The editor (an Electron page, origin app://.) and browser tools on this PC call the engine across origins.
+    /// Allowed as VOICEVOX ENGINE's default policy does: app://. and http(s)://localhost / 127.0.0.1 on any port.
+    /// </summary>
+    private static readonly Regex AllowedOrigin = new(@"^(app://\.|https?://(localhost|127\.0\.0\.1)(:\d+)?)$", RegexOptions.IgnoreCase);
+
+    public static void UseCors(WebApplication app) => app.Use(async (ctx, next) =>
+    {
+        string origin = ctx.Request.Headers.Origin.ToString();
+        if (origin.Length > 0 && AllowedOrigin.IsMatch(origin))
+        {
+            var h = ctx.Response.Headers;
+            h.AccessControlAllowOrigin = origin;
+            h.AccessControlAllowCredentials = "true";
+            h.Vary = "Origin";
+            if (HttpMethods.IsOptions(ctx.Request.Method) && ctx.Request.Headers.AccessControlRequestMethod.Count > 0)
+            {
+                h.AccessControlAllowMethods = "GET, POST, PUT, DELETE, OPTIONS";
+                h.AccessControlAllowHeaders = ctx.Request.Headers.AccessControlRequestHeaders.ToString() is { Length: > 0 } asked ? asked : "*";
+                h.AccessControlMaxAge = "600";
+                ctx.Response.StatusCode = StatusCodes.Status200OK;
+                return;
+            }
+        }
+        await next(ctx);
+    });
+
+    public static void Map(WebApplication app, ServerOptions o, VoicevoxOptions vv, VoiceStore voices,
+        Func<IReadOnlyList<(string Id, ISpeechEngine Engine)>> models)
+    {
+        static IResult Detail(int status, string message) => Results.Json(new JsonObject { ["detail"] = message }, statusCode: status);
+
+        List<VoicevoxSpeaker> Speakers() => VoicevoxCatalog.Build(voices.List(out _), models().Select(m => m.Id).ToList());
+
+        VoicevoxStyle? FindStyle(int id) => Speakers().SelectMany(s => s.Styles).FirstOrDefault(s => s.Id == id);
+
+        ISpeechEngine? EngineOf(VoicevoxStyle style) => models().FirstOrDefault(m => m.Id == style.ModelId).Engine;
+
+        // "speaker" is the style id (the older name kept by VOICEVOX ENGINE); "style_id" is accepted too.
+        static int? StyleIdOf(HttpRequest r) =>
+            int.TryParse(r.Query["speaker"].ToString() is { Length: > 0 } s ? s : r.Query["style_id"].ToString(),
+                NumberStyles.Integer, CultureInfo.InvariantCulture, out int id) ? id : null;
+
+        var manifest = new Lazy<JsonObject>(() => VoicevoxManifest.Build(vv.LicenseDir));
+
+        app.MapGet("/version", () => Results.Json(vv.EngineVersion));
+        app.MapGet("/core_versions", () => Results.Json(new JsonArray(vv.EngineVersion)));
+        app.MapGet("/engine_manifest", () => Results.Json(manifest.Value));
+        app.MapGet("/supported_devices", () => Results.Json(vv.SupportedDevices()));
+
+        app.MapGet("/speakers", () => Results.Json(new JsonArray(Speakers().Select(s => (JsonNode)new JsonObject
+        {
+            ["name"] = s.Name,
+            ["speaker_uuid"] = s.Uuid,
+            ["styles"] = new JsonArray(s.Styles.Select(st => (JsonNode)new JsonObject
+            {
+                ["name"] = st.Name,
+                ["id"] = st.Id,
+                ["type"] = "talk",
+            }).ToArray()),
+            ["version"] = vv.EngineVersion,
+            ["supported_features"] = new JsonObject { ["permitted_synthesis_morphing"] = "NOTHING" },
+        }).ToArray())));
+
+        app.MapGet("/speaker_info", (HttpRequest r) =>
+        {
+            string uuid = r.Query["speaker_uuid"].ToString();
+            var speaker = Speakers().FirstOrDefault(s => s.Uuid.Equals(uuid, StringComparison.OrdinalIgnoreCase));
+            if (speaker is null) return Detail(404, $"該当する話者が見つかりません: {uuid}");
+            string picture = Convert.ToBase64String(Picture(o.VoicesDir, speaker.Voice));
+            var samples = new JsonArray(VoiceSamples(speaker.Voice).Select(x => (JsonNode)x).ToArray());
+            return Results.Json(new JsonObject
+            {
+                ["policy"] = Policy(speaker.Voice),
+                ["portrait"] = picture,
+                ["style_infos"] = new JsonArray(speaker.Styles.Select(st => (JsonNode)new JsonObject
+                {
+                    ["id"] = st.Id,
+                    ["icon"] = picture,
+                    ["portrait"] = null,
+                    ["voice_samples"] = samples.DeepClone(),
+                }).ToArray()),
+            });
+        });
+
+        // Singing is not supported (manifest: sing = false); an empty list keeps clients that ask anyway working.
+        app.MapGet("/singers", () => Results.Json(new JsonArray()));
+
+        // A model loads (and on first use downloads) when a style of it is initialized or first synthesized.
+        app.MapPost("/initialize_speaker", async (HttpRequest r) =>
+        {
+            if (StyleIdOf(r) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
+            try
+            {
+                switch (EngineOf(style))
+                {
+                    case LazyEngine lazy: await lazy.StartLoading(); break;
+                    case PendingEngine pending: await pending.Loading; break;
+                }
+            }
+            catch (Exception ex)
+            {
+                return Detail(500, $"モデル '{style.ModelId}' を読み込めませんでした: {ex.GetBaseException().Message}");
+            }
+            return Results.NoContent();
+        });
+
+        app.MapGet("/is_initialized_speaker", (HttpRequest r) =>
+        {
+            if (StyleIdOf(r) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
+            return Results.Json(EngineOf(style) switch
+            {
+                LazyEngine lazy => lazy.Status == "loaded",
+                PendingEngine pending => pending.IsReady,
+                _ => true,
+            });
+        });
+
+        app.MapPost("/audio_query", (HttpRequest r) =>
+        {
+            if (StyleIdOf(r) is not int id || FindStyle(id) is null) return Detail(404, "該当するスタイルが見つかりません。");
+            var phrases = VoicevoxText.ToAccentPhrases(r.Query["text"].ToString());
+            return Results.Json(new JsonObject
+            {
+                ["accent_phrases"] = phrases,
+                ["speedScale"] = 1.0,
+                ["pitchScale"] = 0.0,
+                ["intonationScale"] = 1.0,
+                ["volumeScale"] = 1.0,
+                ["prePhonemeLength"] = 0.1,
+                ["postPhonemeLength"] = 0.1,
+                ["pauseLength"] = null,
+                ["pauseLengthScale"] = 1.0,
+                ["outputSamplingRate"] = SampleRate,
+                ["outputStereo"] = false,
+                ["kana"] = VoicevoxText.Kana(phrases),
+            });
+        });
+
+        app.MapPost("/accent_phrases", (HttpRequest r) =>
+        {
+            if (StyleIdOf(r) is not int id || FindStyle(id) is null) return Detail(404, "該当するスタイルが見つかりません。");
+            bool isKana = r.Query["is_kana"].ToString().Equals("true", StringComparison.OrdinalIgnoreCase);
+            return Results.Json(VoicevoxText.ToAccentPhrases(r.Query["text"].ToString(), isKana));
+        });
+
+        // Pitch and lengths are the model's own: the phrases go back unchanged.
+        async Task<IResult> Echo(HttpRequest r) =>
+            await JsonNode.ParseAsync(r.Body) is JsonArray phrases ? Results.Json(phrases) : Detail(422, "アクセント句のリストを送ってください。");
+        app.MapPost("/mora_data", (Delegate)Echo);
+        app.MapPost("/mora_length", (Delegate)Echo);
+        app.MapPost("/mora_pitch", (Delegate)Echo);
+
+        app.MapPost("/validate_kana", () => Results.Json(true));
+
+        app.MapPost("/synthesis", (Delegate)Synthesis);
+        app.MapPost("/cancellable_synthesis", (Delegate)Synthesis);
+
+        app.MapPost("/multi_synthesis", async (HttpContext ctx) =>
+        {
+            if (StyleIdOf(ctx.Request) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
+            if (await JsonNode.ParseAsync(ctx.Request.Body) is not JsonArray queries) return Detail(422, "AudioQuery のリストを送ってください。");
+            using var zip = new MemoryStream();
+            using (var archive = new ZipArchive(zip, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                for (int i = 0; i < queries.Count; i++)
+                {
+                    if (queries[i] is not JsonObject query) return Detail(422, "AudioQuery のリストを送ってください。");
+                    var (wav, error) = await Render(ctx, style, query);
+                    if (error is not null) return error;
+                    var entry = archive.CreateEntry($"{i + 1:D3}.wav", CompressionLevel.Fastest);
+                    await using var s = entry.Open();
+                    await s.WriteAsync(wav);
+                }
+            }
+            return Results.File(zip.ToArray(), "application/zip");
+        });
+
+        app.MapPost("/connect_waves", async (HttpRequest r) =>
+        {
+            if (await JsonNode.ParseAsync(r.Body) is not JsonArray waves || waves.Count == 0) return Detail(422, "WAV (base64) のリストを送ってください。");
+            AudioData? first = null;
+            var channels = new List<List<float>>();
+            foreach (var node in waves)
+            {
+                AudioData audio;
+                try
+                {
+                    audio = WavFile.Read(new MemoryStream(Convert.FromBase64String(node!.GetValue<string>())));
+                }
+                catch (Exception ex) when (ex is FormatException or InvalidDataException or InvalidOperationException or EndOfStreamException)
+                {
+                    return Detail(422, $"WAV を読めませんでした: {ex.Message}");
+                }
+                first ??= audio;
+                if (channels.Count == 0) channels.AddRange(Enumerable.Range(0, first.Channels).Select(_ => new List<float>()));
+                for (int c = 0; c < first.Channels; c++)
+                {
+                    var samples = audio.Samples[Math.Min(c, audio.Channels - 1)];
+                    channels[c].AddRange(audio.SampleRate == first.SampleRate ? samples : AudioDsp.Resample(samples, audio.SampleRate, first.SampleRate));
+                }
+            }
+            return Results.File(Wav(channels.Select(c => c.ToArray()).ToArray(), first!.SampleRate), "audio/wav");
+        });
+
+        // Features VOICEVOX ENGINE has and this engine does not (manifest: off): answers that keep clients going.
+        app.MapGet("/presets", () => Results.Json(new JsonArray()));
+        app.MapGet("/user_dict", () => Results.Json(new JsonObject()));
+        app.MapPost("/import_user_dict", () => Results.NoContent());
+        app.MapPost("/morphable_targets", async (HttpRequest r) =>
+        {
+            if (await JsonNode.ParseAsync(r.Body) is not JsonArray ids) return Detail(422, "スタイル ID のリストを送ってください。");
+            var all = Speakers().SelectMany(s => s.Styles).Select(s => s.Id).ToList();
+            return Results.Json(new JsonArray(ids.Select(_ =>
+            {
+                var targets = new JsonObject();
+                foreach (var target in all) targets[target.ToString(CultureInfo.InvariantCulture)] = new JsonObject { ["is_morphable"] = false };
+                return (JsonNode)targets;
+            }).ToArray()));
+        });
+
+        async Task<IResult> Synthesis(HttpContext ctx)
+        {
+            if (StyleIdOf(ctx.Request) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
+            JsonObject? query;
+            try
+            {
+                query = await JsonNode.ParseAsync(ctx.Request.Body) as JsonObject;
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                query = null;
+            }
+            if (query is null) return Detail(422, "AudioQuery を JSON で送ってください。");
+            var (wav, error) = await Render(ctx, style, query);
+            return error ?? Results.File(wav, "audio/wav");
+        }
+
+        // Synthesize the sentence of an AudioQuery in a style and apply the query's output settings.
+        async Task<(byte[] Wav, IResult? Error)> Render(HttpContext ctx, VoicevoxStyle style, JsonObject query)
+        {
+            static double Num(JsonNode? node, double fallback) =>
+                node is JsonValue v && v.TryGetValue<double>(out var d) ? d : fallback;
+
+            string text = VoicevoxText.FromAccentPhrases(query["accent_phrases"]);
+            double speed = Math.Clamp(Num(query["speedScale"], 1.0), 0.25, 4.0);
+            double volume = Math.Max(0, Num(query["volumeScale"], 1.0));
+            double pre = Math.Max(0, Num(query["prePhonemeLength"], 0.1));
+            double post = Math.Max(0, Num(query["postPhonemeLength"], 0.1));
+            int outputRate = (int)Num(query["outputSamplingRate"], SampleRate);
+            if (outputRate is < 8000 or > 192000) return ([], Detail(422, $"outputSamplingRate {outputRate} には対応していません。"));
+            bool stereo = query["outputStereo"] is JsonValue sv && sv.TryGetValue<bool>(out var b) && b;
+
+            var audio = new List<float>();
+            int rate = SampleRate;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            if (text.Length > 0)
+            {
+                var engine = EngineOf(style);
+                if (engine is null) return ([], Detail(404, $"モデル '{style.ModelId}' がありません。"));
+                var req = new SamplingRequest { Text = text };
+                var voice = style.Voice;
+                if (voice.RefEmbed is not null) req.RefEmbed = voice.RefEmbed;
+                else if (voice.RefLatents.Count > 0) req.RefLatents = voice.RefLatents.ToList();
+                else req.RefWavs = voice.RefWavs.ToList();
+                try
+                {
+                    new SpeechOptions(new JsonObject(), new JsonObject(), o.Defaults).ApplySampling(req, speed);
+                }
+                catch (Exception ex) when (ex is SpeechOptionException or FormatException or InvalidOperationException)
+                {
+                    return ([], Detail(500, $"サーバーの既定値が正しくありません: {ex.Message}"));
+                }
+                req.Seed = VoicevoxCatalog.StableSeed(text, style.Id);
+                req.CancellationToken = ctx.RequestAborted;
+                var pieces = o.ChunkingEnabled && text.Length > o.ChunkMinChars
+                    ? SpeechChunker.Split(text, o.ChunkMinChars, o.FirstSentenceChunkMinChars)
+                    : [text];
+                try
+                {
+                    foreach (var piece in pieces)
+                    {
+                        var r = req.Clone();
+                        r.Text = piece;
+                        var result = await Task.Run(() => engine.Synthesize(r));
+                        audio.AddRange(result.Audio);
+                        rate = result.SampleRate;
+                    }
+                }
+                catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+                {
+                    return ([], Results.Empty);
+                }
+                catch (Exception ex) when (ex is ArgumentException or FileNotFoundException or InvalidDataException or NotSupportedException)
+                {
+                    return ([], Detail(422, ex.Message));
+                }
+                catch (Exception ex)
+                {
+                    o.Log($"[voicevox] synthesis failed: {ex}");
+                    return ([], Detail(500, ex.GetBaseException().Message));
+                }
+            }
+
+            var mono = new float[(int)Math.Round(pre * rate) + audio.Count + (int)Math.Round(post * rate)];
+            int at = (int)Math.Round(pre * rate);
+            for (int i = 0; i < audio.Count; i++) mono[at + i] = (float)(audio[i] * volume);
+            if (outputRate != rate) mono = AudioDsp.Resample(mono, rate, outputRate);
+            o.Log($"[voicevox] style={style.Id} ({style.Voice.Id} / {style.ModelId}) chars={text.Length} " +
+                  $"audio={audio.Count / (double)rate:F2}s took={sw.Elapsed.TotalSeconds:F2}s");
+            return (Wav(stereo ? [mono, mono] : [mono], outputRate), null);
+        }
+    }
+
+    private static byte[] Wav(float[][] channels, int sampleRate)
+    {
+        using var m = new MemoryStream();
+        WavFile.WritePcm16(m, channels, sampleRate);
+        return m.ToArray();
+    }
+
+    /// <summary>The voice's picture: voices/&lt;id&gt;.png when there is one, else a generated icon.</summary>
+    internal static byte[] Picture(string voicesDir, VoiceSpec voice)
+    {
+        var custom = Path.Combine(voicesDir, voice.Id + ".png");
+        if (File.Exists(custom))
+        {
+            try
+            {
+                return File.ReadAllBytes(custom);
+            }
+            catch (IOException)
+            {
+            }
+        }
+        return PngImage.VoiceIcon((uint)VoicevoxCatalog.StableId(voice.Id) * 2654435761u);
+    }
+
+    /// <summary>The voice's first reference clip as the sample to listen to (when it is a WAV of at most 3 MB).</summary>
+    private static IEnumerable<string> VoiceSamples(VoiceSpec voice)
+    {
+        var wav = voice.RefWavs.FirstOrDefault();
+        if (wav is null || !File.Exists(wav) || new FileInfo(wav).Length > 3 * 1024 * 1024) yield break;
+        byte[] bytes;
+        try
+        {
+            bytes = File.ReadAllBytes(wav);
+        }
+        catch (IOException)
+        {
+            yield break;
+        }
+        yield return Convert.ToBase64String(bytes);
+    }
+
+    private static string Policy(VoiceSpec voice)
+    {
+        string source = voice.RefWavs.Count > 0 ? string.Join("、", voice.RefWavs.Select(Path.GetFileName))
+            : voice.RefEmbed is not null ? Path.GetFileName(voice.RefEmbed)
+            : string.Join("、", voice.RefLatents.Select(Path.GetFileName));
+        return $"""
+            # {voice.Id}
+
+            Irodori-TTS（Aratako 氏、MIT License）が、声フォルダの参照音声（{source}）の声を真似て読み上げます。
+            この話者は、Irodori-TTS-csharp の VOICEVOX 互換エンジンが声フォルダのファイルから作ったもので、
+            VOICEVOX の公式キャラクターではありません。
+
+            ## 利用上の注意
+
+            - 参照音声の声の権利は、その声の持ち主にあります。本人の許可なく他人の声を参照音声に使わないでください。
+            - 生成した音声を、本人へのなりすまし、詐欺、誤解を招く目的に使わないでください。
+            - 合成音声であることを、必要に応じて明示してください。
+            - 配布物に入っている「女声1〜6」「男声1〜4」は、参照音声なしで生成した声を参照音声にしたもので、実在の人物の声ではありません。
+
+            モデルの利用条件は、各モデル（Aratako/Irodori-TTS-* と Aratako/Semantic-DACVAE-Japanese-32dim）のモデルカードに従います。
+            """;
+    }
+}

@@ -46,6 +46,31 @@ public sealed class ServerOptions
     /// picks one with its <c>model</c> field.
     /// </summary>
     public IReadOnlyDictionary<string, ISpeechEngine> ExtraModels { get; init; } = new Dictionary<string, ISpeechEngine>();
+    /// <summary>Serve the VOICEVOX ENGINE compatible API as well (<c>--voicevox</c>; null: off).</summary>
+    public Voicevox.VoicevoxOptions? Voicevox { get; init; }
+}
+
+/// <summary>
+/// The main engine while it is still loading: the server answers (e.g. VOICEVOX's start-up check) at once, and a
+/// synthesis waits for the load. A load failure is thrown to each synthesis.
+/// </summary>
+public sealed class PendingEngine(Task<ISpeechEngine> loading, string name) : ISpeechEngine
+{
+    public Task<ISpeechEngine> Loading => loading;
+    public bool IsReady => loading.IsCompletedSuccessfully;
+
+    /// <summary>"loading", "loaded" or "failed".</summary>
+    public string Status => loading.IsCompletedSuccessfully ? "loaded" : loading.IsCompleted ? "failed" : "loading";
+
+    public string? Error => loading.IsFaulted ? loading.Exception?.GetBaseException().Message : null;
+    public string Description => IsReady ? loading.Result.Description : $"{name} ({Status})";
+    public bool IsMeanFlow => IsReady && loading.Result.IsMeanFlow;
+    public SamplingResult Synthesize(SamplingRequest request) => loading.GetAwaiter().GetResult().Synthesize(request);
+
+    public void PrepareReference(SamplingRequest request)
+    {
+        if (IsReady) loading.Result.PrepareReference(request);
+    }
 }
 
 /// <summary>
@@ -284,6 +309,8 @@ public static class ServerApp
             await next(ctx);
         });
 
+        if (o.Voicevox is not null) Voicevox.VoicevoxApi.UseCors(app);
+
         // Character studio: generate no-reference voices, listen, and save the ones to keep as voices.
         app.MapGet("/", () => Results.Content(StudioHtml.Value, "text/html; charset=utf-8"));
 
@@ -296,12 +323,18 @@ public static class ServerApp
             {
                 ["id"] = id,
                 ["backend"] = e.Description,
-                ["status"] = e is LazyEngine lazy ? lazy.Status : "loaded",
-                ["error"] = (e as LazyEngine)?.Error,
+                ["status"] = e switch { LazyEngine lazy => lazy.Status, PendingEngine pending => pending.Status, _ => "loaded" },
+                ["error"] = e switch { LazyEngine lazy => lazy.Error, PendingEngine pending => pending.Error, _ => null },
             };
             // Under GpuResidency: whether the model is on the GPU now (else its next request loads it again) and in
             // its memory-saving form (bf16).
-            if (((e as LazyEngine)?.Loaded as ResidentModel ?? e as ResidentModel) is { } resident)
+            var inner = e switch
+            {
+                LazyEngine lazy => lazy.Loaded,
+                PendingEngine { IsReady: true } pending => pending.Loading.Result,
+                _ => e,
+            };
+            if (inner is ResidentModel resident)
             {
                 json["on_gpu"] = resident.IsLoaded;
                 json["memory_saving"] = resident.MemorySaving;
@@ -734,6 +767,8 @@ public static class ServerApp
                 }
             }
         }
+
+        if (o.Voicevox is { } vv) Voicevox.VoicevoxApi.Map(app, o, vv, voices, () => AllModels().ToList());
 
         app.MapFallback(() => Error(404, "Not found."));
         return app;

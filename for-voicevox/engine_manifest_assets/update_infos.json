@@ -1,0 +1,12 @@
+[
+    {
+        "version": "0.3.0",
+        "descriptions": [
+            "VOICEVOX から呼べる VOICEVOX 互換エンジンとして配布を始めました（VVPP）",
+            "声フォルダの声ごとに話者を作り、v4 / v5 / v5 高速 の 3 つのモデルをスタイルとして選べます",
+            "Irodori-TTS v5（v5-Small）と v5 MeanFlow（v5-Small-MF）に対応しました",
+            "CPU でのデコードを速くしました（Snake 活性化を 1 パスで計算）"
+        ],
+        "contributors": []
+    }
+]

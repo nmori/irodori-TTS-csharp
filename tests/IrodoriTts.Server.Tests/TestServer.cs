@@ -102,7 +102,8 @@ public sealed class TestServer : IAsyncDisposable
     public static async Task<TestServer> StartAsync(
         string? apiKey = null, string? defaultVoice = null, bool allowNoRef = true, Action<string>? prepareVoices = null,
         Func<JsonObject?>? modelStatus = null, JsonObject? defaults = null,
-        IReadOnlyDictionary<string, ISpeechEngine>? extraModels = null)
+        IReadOnlyDictionary<string, ISpeechEngine>? extraModels = null, Voicevox.VoicevoxOptions? voicevox = null,
+        ISpeechEngine? mainEngine = null)
     {
         var dir = Path.Combine(Path.GetTempPath(), "irodori-server-tests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -120,7 +121,8 @@ public sealed class TestServer : IAsyncDisposable
             ModelStatus = modelStatus,
             Defaults = defaults,
             ExtraModels = extraModels ?? new Dictionary<string, ISpeechEngine>(),
-        }, engine);
+            Voicevox = voicevox,
+        }, mainEngine ?? engine);
         await app.StartAsync();
         var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
         return new TestServer(app, dir, address, engine);
