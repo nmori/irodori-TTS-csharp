@@ -165,7 +165,10 @@ ISpeechEngine SetUp(TtsBackend loaded)
         long workspace = long.Parse(Args.Str(opts, "gpu-workspace-mb") ?? "1536", CultureInfo.InvariantCulture) * 1048576;
         var gpu = new GpuResidency(budget, workspace, Console.WriteLine);
         var codec = mainCodec.Share();
-        gpu.SharedBytes = codec.ParameterBytes;
+        // Counted only when the codec is on the models' GPU (--codec-device can put it on the CPU or another GPU).
+        var modelDevice = TorchSharp.torch.device(mainPlan.ModelDevice);
+        bool codecOnModelGpu = codec.Device.type == modelDevice.type && Math.Max(codec.Device.index, 0) == Math.Max(modelDevice.index, 0);
+        gpu.SharedBytes = codecOnModelGpu ? codec.ParameterBytes : 0;
         if (budget is long b)
         {
             Console.WriteLine($"[gpu] {b / 1048576} MB available to the models (free before loading" +
