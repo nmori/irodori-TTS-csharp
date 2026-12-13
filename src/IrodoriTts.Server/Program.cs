@@ -68,6 +68,7 @@ var options = new ServerOptions
     Port = int.Parse(Opt("port", "IRODORI_PORT", voicevox ? "50121" : "8088"), CultureInfo.InvariantCulture),
     ModelName = Opt("model-name", "IRODORI_MODEL_NAME", "irodori-tts"),
     ApiKey = Args.Str(opts, "api-key") ?? Environment.GetEnvironmentVariable("IRODORI_API_KEY"),
+    AllowedHosts = Opt("allowed-hosts", "IRODORI_ALLOWED_HOSTS", "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
     DefaultVoice = Args.Str(opts, "default-voice") ?? Environment.GetEnvironmentVariable("IRODORI_DEFAULT_VOICE"),
     AllowNoRef = !Opt("allow-no-ref-voice", "IRODORI_ALLOW_NO_REF_VOICE", "true").Equals("false", StringComparison.OrdinalIgnoreCase),
     VoicesDir = Args.Str(opts, "voices-dir") ?? Environment.GetEnvironmentVariable("IRODORI_VOICES_DIR") ?? (voicevox ? VoicevoxVoicesDir() : "voices"),
@@ -164,7 +165,10 @@ ISpeechEngine SetUp(TtsBackend loaded)
         long workspace = long.Parse(Args.Str(opts, "gpu-workspace-mb") ?? "1536", CultureInfo.InvariantCulture) * 1048576;
         var gpu = new GpuResidency(budget, workspace, Console.WriteLine);
         var codec = mainCodec.Share();
-        gpu.SharedBytes = codec.ParameterBytes;
+        // Counted only when the codec is on the models' GPU (--codec-device can put it on the CPU or another GPU).
+        var modelDevice = TorchSharp.torch.device(mainPlan.ModelDevice);
+        bool codecOnModelGpu = codec.Device.type == modelDevice.type && Math.Max(codec.Device.index, 0) == Math.Max(modelDevice.index, 0);
+        gpu.SharedBytes = codecOnModelGpu ? codec.ParameterBytes : 0;
         if (budget is long b)
         {
             Console.WriteLine($"[gpu] {b / 1048576} MB available to the models (free before loading" +
@@ -173,10 +177,14 @@ ISpeechEngine SetUp(TtsBackend loaded)
                 $"workspace {workspace / 1048576} MB");
         }
         (residency, sharedCodec) = (gpu, codec);
-        return new ResidentModel(gpu, options.ModelName,
+        var main = new ResidentModel(gpu, options.ModelName,
             saving => new BackendEngine(TtsBackend.LoadTorch(saving ? mainPlan with { Precision = "bf16" } : mainPlan, Console.WriteLine, sharedCodec: codec)),
             saving => mainPlan.EstimateModelBytes(saving ? "bf16" : null),
             loaded: switchable.Current);
+        // Loaded as configured before the budget was known: on a GPU too small for it so, use the memory-saving form
+        // rather than spill into shared system memory (many times slower).
+        main.FitToBudget();
+        return main;
     }
     return switchable;
 }
@@ -244,6 +252,7 @@ try
     var app = ServerApp.Build(new ServerOptions
     {
         Host = options.Host, Port = options.Port, ModelName = options.ModelName, ApiKey = options.ApiKey,
+        AllowedHosts = options.AllowedHosts,
         DefaultVoice = options.DefaultVoice, AllowNoRef = options.AllowNoRef, VoicesDir = options.VoicesDir,
         ChunkingEnabled = options.ChunkingEnabled, ChunkMinChars = options.ChunkMinChars,
         FirstSentenceChunkMinChars = options.FirstSentenceChunkMinChars,
@@ -468,7 +477,9 @@ internal static class Args
           --port <P>                 IRODORI_PORT, default 8088
           --voices-dir <DIR>         IRODORI_VOICES_DIR, default ./voices (*.wav, *.speaker.safetensors, voices.json)
           --model-name <NAME>        IRODORI_MODEL_NAME, default irodori-tts
-          --api-key <KEY>            IRODORI_API_KEY (Bearer token for /v1/*)
+          --api-key <KEY>            IRODORI_API_KEY (Bearer token for /v1/*, and with --voicevox its API)
+          --allowed-hosts <H,H>      IRODORI_ALLOWED_HOSTS: host names the server answers besides IP addresses, localhost,
+                                     --host and this PC's name ("*": any). Others get 403 (DNS rebinding)
           --default-voice <ID>       IRODORI_DEFAULT_VOICE
           --allow-no-ref-voice <B>   IRODORI_ALLOW_NO_REF_VOICE, default true (voice "none")
           --chunking <B>             IRODORI_DEFAULT_CHUNKING_ENABLED, default true: split long input at punctuation

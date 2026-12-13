@@ -335,6 +335,63 @@ public class ServerApiTests
     }
 
     [Fact]
+    public async Task Speech_FromAnotherSite_IsRefused()
+    {
+        // Browsers send a text/plain POST across sites without asking first; the server must not act on it.
+        await using var s = await TestServer.StartAsync(prepareVoices: Voices);
+        var req = new HttpRequestMessage(HttpMethod.Post, "/v1/audio/speech")
+        {
+            Content = new StringContent(Speech().ToJsonString(), System.Text.Encoding.UTF8, "text/plain"),
+        };
+        req.Headers.Add("Origin", "https://example.com");
+        Assert.Equal(HttpStatusCode.Forbidden, (await s.Client.SendAsync(req)).StatusCode);
+        Assert.Empty(s.Engine.Requests);
+
+        // The studio page is served by the server itself (same origin).
+        var own = new HttpRequestMessage(HttpMethod.Post, "/v1/audio/speech")
+        {
+            Content = new StringContent(Speech().ToJsonString(), System.Text.Encoding.UTF8, "application/json"),
+        };
+        own.Headers.Add("Origin", s.Client.BaseAddress!.GetLeftPart(UriPartial.Authority));
+        Assert.Equal(HttpStatusCode.OK, (await s.Client.SendAsync(own)).StatusCode);
+    }
+
+    [Fact]
+    public async Task DnsRebinding_OtherHostNamesAreRefused()
+    {
+        // A page of attacker.example whose name was made to point at this PC: Host and Origin agree, but the name is
+        // not one of this server's.
+        static HttpRequestMessage Rebound(TestServer s)
+        {
+            var req = new HttpRequestMessage(HttpMethod.Post, "/v1/audio/speech")
+            {
+                Content = new StringContent(Speech().ToJsonString(), System.Text.Encoding.UTF8, "text/plain"),
+            };
+            req.Headers.Host = $"attacker.example:{s.Client.BaseAddress!.Port}";
+            req.Headers.Add("Origin", $"http://attacker.example:{s.Client.BaseAddress!.Port}");
+            return req;
+        }
+        await using (var s = await TestServer.StartAsync(prepareVoices: Voices))
+        {
+            Assert.Equal(HttpStatusCode.Forbidden, (await s.Client.SendAsync(Rebound(s))).StatusCode);
+            Assert.Empty(s.Engine.Requests);
+
+            // IP addresses and localhost are this server's names.
+            foreach (var host in new[] { "localhost", "[::1]", "192.168.1.10" })
+            {
+                var get = new HttpRequestMessage(HttpMethod.Get, "/health");
+                get.Headers.Host = $"{host}:{s.Client.BaseAddress!.Port}";
+                Assert.Equal(HttpStatusCode.OK, (await s.Client.SendAsync(get)).StatusCode);
+            }
+        }
+        // A name given with --allowed-hosts is the server's own.
+        await using (var s = await TestServer.StartAsync(prepareVoices: Voices, allowedHosts: ["attacker.example"]))
+        {
+            Assert.Equal(HttpStatusCode.OK, (await s.Client.SendAsync(Rebound(s))).StatusCode);
+        }
+    }
+
+    [Fact]
     public async Task VoiceUpload_GetAndDelete()
     {
         await using var s = await TestServer.StartAsync();

@@ -20,7 +20,8 @@ public static partial class TextNormalizer
         ("〇", "○"),
     ];
 
-    [GeneratedRegex("[;▼♀♂《》≪≫①②③④⑤⑥]")]
+    // U+E63E (a private-use character, as in Irodori-TTS) is written as an escape: it does not show.
+    [GeneratedRegex("[;▼♀♂《》≪≫①②③④⑤⑥\uE63E]")]
     private static partial Regex SymbolsRegex();
 
     [GeneratedRegex("[˗‐-―⁃−⎯⏤─━⸺⸻]")]

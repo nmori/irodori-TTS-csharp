@@ -103,7 +103,7 @@ public sealed class TestServer : IAsyncDisposable
         string? apiKey = null, string? defaultVoice = null, bool allowNoRef = true, Action<string>? prepareVoices = null,
         Func<JsonObject?>? modelStatus = null, JsonObject? defaults = null,
         IReadOnlyDictionary<string, ISpeechEngine>? extraModels = null, Voicevox.VoicevoxOptions? voicevox = null,
-        ISpeechEngine? mainEngine = null)
+        ISpeechEngine? mainEngine = null, IReadOnlyList<string>? allowedHosts = null)
     {
         var dir = Path.Combine(Path.GetTempPath(), "irodori-server-tests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -114,6 +114,7 @@ public sealed class TestServer : IAsyncDisposable
             Host = "127.0.0.1",
             Port = 0,
             ApiKey = apiKey,
+            AllowedHosts = allowedHosts ?? [],
             DefaultVoice = defaultVoice,
             AllowNoRef = allowNoRef,
             VoicesDir = dir,

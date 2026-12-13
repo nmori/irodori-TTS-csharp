@@ -5,6 +5,18 @@ namespace IrodoriTts.Tests;
 public class AudioDspTests
 {
     [Fact]
+    public void Resample_CommonRatesWork_UnrelatedRatesAreRefusedBeforeAllocating()
+    {
+        int[] common = [8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000];
+        foreach (int from in common)
+        {
+            foreach (int to in common) Assert.NotNull(AudioDsp.Resample(new float[10], from, to));
+        }
+        Assert.Throws<ArgumentException>(() => AudioDsp.Resample(new float[10], 48000, 16001));
+        Assert.Throws<ArgumentException>(() => AudioDsp.Resample(new float[10], 48000, 48001));
+    }
+
+    [Fact]
     public void LoudnessOfFullScaleSineIsAboutMinus3Lufs()
     {
         // ITU-R BS.1770: a 997 Hz full-scale sine reads -3.01 LKFS on one channel.

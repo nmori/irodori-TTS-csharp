@@ -33,24 +33,29 @@ static class DecodeBench
                 long nOut = (len + 1) * s - 2 * pad + outPad;
                 return y[.., .., pad..(int)(pad + nOut)].contiguous();
             }
-            double Time(Func<Tensor> f)
-            {
-                f().Dispose();
-                var best = double.MaxValue;
-                for (int i = 0; i < 3; i++)
-                {
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    f().Dispose();
-                    best = Math.Min(best, sw.Elapsed.TotalSeconds);
-                }
-                return best;
-            }
             var a = Transposed();
             var p = Polyphase();
             Console.WriteLine($"stride {s,2} ({cin}->{cout}, {len} -> {a.shape[2]}): conv_transpose {Time(Transposed):F3}s  polyphase {Time(Polyphase):F3}s  max diff {(a - p).abs().max().item<float>():E2}");
             len = a.shape[2];
             cin = cout;
         }
+    }
+
+    /// <summary>
+    /// Best of three runs of <paramref name="f"/> (after one warm-up run). Each run gets its own dispose scope, so the
+    /// tensors it makes on the way (not only the result) are freed before the next one.
+    /// </summary>
+    private static double Time(Func<Tensor> f)
+    {
+        var best = double.MaxValue;
+        for (int i = 0; i < 4; i++)
+        {
+            using var scope = torch.NewDisposeScope();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            f();
+            if (i > 0) best = Math.Min(best, sw.Elapsed.TotalSeconds);
+        }
+        return best;
     }
 
     /// <summary>The residual units' convolutions (kernel 7 with dilation 1 / 3 / 9, then kernel 1) at each decoder stage.</summary>
@@ -65,18 +70,6 @@ static class DecodeBench
             var w7 = torch.randn(c, c, 7) * 0.01;
             var w1 = torch.randn(c, c, 1) * 0.01;
             var b = torch.randn(c);
-            double Time(Func<Tensor> f)
-            {
-                f().Dispose();
-                var best = double.MaxValue;
-                for (int i = 0; i < 3; i++)
-                {
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    f().Dispose();
-                    best = Math.Min(best, sw.Elapsed.TotalSeconds);
-                }
-                return best;
-            }
             var parts = new List<string>();
             double stage = 0;
             foreach (int d in new[] { 1, 3, 9 })

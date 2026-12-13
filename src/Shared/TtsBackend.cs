@@ -133,8 +133,9 @@ internal sealed class TtsBackend(
         }
         if (backend != "torch") throw new ArgumentException($"Unknown --backend {backend}. Use auto, torch or onnx.");
         var plan = await ResolveTorchAsync(option, log).ConfigureAwait(false);
-        // Measured before loading: the memory this server's models may share (see the server's GPU residency).
-        var gpu = plan.OnCuda ? GpuMemory.Query() : null;
+        // Measured before loading, on the device the model goes to: the memory this server's models may share (see the
+        // server's GPU residency).
+        var gpu = plan.OnCuda ? GpuMemory.Query(TorchSharp.torch.device(plan.ModelDevice)) : null;
         var loaded = LoadTorch(plan, log, onnxAuto);
         loaded.GpuMemoryBeforeLoad = gpu;
         return loaded;

@@ -9,8 +9,9 @@ namespace IrodoriTts.Server.Tests;
 /// <summary>The VOICEVOX ENGINE compatible API (--voicevox), as the VOICEVOX editor calls it.</summary>
 public class VoicevoxApiTests
 {
-    private static Task<TestServer> Start(IReadOnlyDictionary<string, ISpeechEngine>? extra = null, ISpeechEngine? main = null) =>
+    private static Task<TestServer> Start(IReadOnlyDictionary<string, ISpeechEngine>? extra = null, ISpeechEngine? main = null, string? apiKey = null) =>
         TestServer.StartAsync(
+            apiKey: apiKey,
             prepareVoices: dir =>
             {
                 TestServer.WriteWav(Path.Combine(dir, "alice.wav"));
@@ -174,9 +175,97 @@ public class VoicevoxApiTests
         Assert.Equal(HttpStatusCode.OK, r.StatusCode);
         Assert.Equal("app://.", r.Headers.GetValues("Access-Control-Allow-Origin").Single());
 
-        var other = new HttpRequestMessage(HttpMethod.Get, "/version");
-        other.Headers.Add("Origin", "https://example.com");
-        Assert.False((await s.Client.SendAsync(other)).Headers.Contains("Access-Control-Allow-Origin"));
+        var local = new HttpRequestMessage(HttpMethod.Get, "/version");
+        local.Headers.Add("Origin", "http://localhost:5173");
+        r = await s.Client.SendAsync(local);
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        Assert.Equal("http://localhost:5173", r.Headers.GetValues("Access-Control-Allow-Origin").Single());
+    }
+
+    [Fact]
+    public async Task OtherSites_AreRefused()
+    {
+        // A page elsewhere could send a "simple" request (text/plain, no preflight): it must not reach the model.
+        await using var s = await Start();
+        int style = await StyleId(s, "alice", "v4");
+        var query = await AudioQuery(s, "テスト。", style);
+        foreach (var origin in new[] { "https://example.com", "null", "http://localhost.example.com" })
+        {
+            var simple = new HttpRequestMessage(HttpMethod.Post, $"/synthesis?speaker={style}")
+            {
+                Content = new StringContent(query.ToJsonString(), Encoding.UTF8, "text/plain"),
+            };
+            simple.Headers.Add("Origin", origin);
+            var r = await s.Client.SendAsync(simple);
+            Assert.Equal(HttpStatusCode.Forbidden, r.StatusCode);
+            Assert.False(r.Headers.Contains("Access-Control-Allow-Origin"));
+
+            var init = new HttpRequestMessage(HttpMethod.Post, $"/initialize_speaker?speaker={style}");
+            init.Headers.Add("Origin", origin);
+            Assert.Equal(HttpStatusCode.Forbidden, (await s.Client.SendAsync(init)).StatusCode);
+        }
+        Assert.Empty(s.Engine.Requests);
+
+        // The server's own pages (the studio) are its own origin.
+        var own = new HttpRequestMessage(HttpMethod.Get, "/speakers");
+        own.Headers.Add("Origin", s.Client.BaseAddress!.GetLeftPart(UriPartial.Authority));
+        Assert.Equal(HttpStatusCode.OK, (await s.Client.SendAsync(own)).StatusCode);
+    }
+
+    [Fact]
+    public async Task ApiKey_CoversTheVoicevoxApi_ButNotThePreflight()
+    {
+        await using var s = await Start(apiKey: "secret");
+        Assert.Equal(HttpStatusCode.Unauthorized, (await s.Client.GetAsync("/speakers")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await s.Client.PostAsync("/audio_query?text=a&speaker=1", null)).StatusCode);
+        var withKey = new HttpRequestMessage(HttpMethod.Get, "/speakers");
+        withKey.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "secret");
+        Assert.Equal(HttpStatusCode.OK, (await s.Client.SendAsync(withKey)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await s.Client.GetAsync("/health")).StatusCode);
+
+        var preflight = new HttpRequestMessage(HttpMethod.Options, "/speakers");
+        preflight.Headers.Add("Origin", "app://.");
+        preflight.Headers.Add("Access-Control-Request-Method", "GET");
+        preflight.Headers.Add("Access-Control-Request-Headers", "authorization");
+        var r = await s.Client.SendAsync(preflight);
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        Assert.Equal("app://.", r.Headers.GetValues("Access-Control-Allow-Origin").Single());
+    }
+
+    [Theory]
+    [InlineData("prePhonemeLength", 1e9)]
+    [InlineData("postPhonemeLength", 31.0)]
+    [InlineData("prePhonemeLength", -1.0)]
+    [InlineData("volumeScale", -1.0)]
+    [InlineData("outputSamplingRate", 1e12)]
+    [InlineData("outputSamplingRate", 16001.0)]   // would need a multi-GB resampling kernel
+    [InlineData("outputSamplingRate", 48001.0)]
+    [InlineData("outputSamplingRate", 44100.5)]
+    public async Task OutOfRangeSettings_Are422(string key, double value)
+    {
+        await using var s = await Start();
+        int style = await StyleId(s, "alice", "v4");
+        var query = await AudioQuery(s, "テスト。", style);
+        query[key] = value;
+        var r = await Synthesis(s, query, style);
+        Assert.Equal((HttpStatusCode)422, r.StatusCode);
+        Assert.NotNull(JsonNode.Parse(await r.Content.ReadAsStringAsync())!["detail"]);
+        Assert.Empty(s.Engine.Requests);
+    }
+
+    [Fact]
+    public async Task TooLongTextOrTooManyQueries_Are422()
+    {
+        await using var s = await Start();
+        int style = await StyleId(s, "alice", "v4");
+        var query = await AudioQuery(s, "あ", style);
+        query["accent_phrases"] = VoicevoxText.ToAccentPhrases(new string('あ', ServerApp.MaxInputChars + 1));
+        Assert.Equal((HttpStatusCode)422, (await Synthesis(s, query, style)).StatusCode);
+
+        var small = await AudioQuery(s, "あ", style);
+        var many = new JsonArray(Enumerable.Range(0, VoicevoxApi.MaxMultiSynthesis + 1).Select(_ => (JsonNode)small.DeepClone()).ToArray());
+        Assert.Equal((HttpStatusCode)422, (await s.PostJsonAsync($"/multi_synthesis?speaker={style}", many.ToJsonString())).StatusCode);
+        Assert.Empty(s.Engine.Requests);
     }
 
     [Fact]
@@ -197,6 +286,23 @@ public class VoicevoxApiTests
         Assert.Equal(HttpStatusCode.OK, (await synthesis).StatusCode);
         Assert.Single(fake.Requests);
         Assert.True(JsonNode.Parse(await s.Client.GetStringAsync($"/is_initialized_speaker?speaker={style}"))!.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task ConnectWaves_RefusesUnrelatedSampleRates()
+    {
+        await using var s = await Start();
+        string Wav(int rate)
+        {
+            using var m = new MemoryStream();
+            WavFile.WritePcm16(m, [new float[100]], rate);
+            return Convert.ToBase64String(m.ToArray());
+        }
+        var r = await s.PostJsonAsync("/connect_waves", new JsonArray(Wav(48000), Wav(16001)).ToJsonString());
+        Assert.Equal((HttpStatusCode)422, r.StatusCode);
+        // Common rates still mix.
+        r = await s.PostJsonAsync("/connect_waves", new JsonArray(Wav(48000), Wav(44100)).ToJsonString());
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
     }
 
     [Fact]

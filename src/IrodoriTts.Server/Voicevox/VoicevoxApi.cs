@@ -41,6 +41,21 @@ internal static class VoicevoxApi
     /// </summary>
     private static readonly Regex AllowedOrigin = new(@"^(app://\.|https?://(localhost|127\.0\.0\.1)(:\d+)?)$", RegexOptions.IgnoreCase);
 
+    /// <summary>Whether a page of <paramref name="origin"/> may call the engine (the editor, or a page on this PC).</summary>
+    public static bool IsAllowedOrigin(string origin) => AllowedOrigin.IsMatch(origin);
+
+    /// <summary>Longest silence before or after the speech (prePhonemeLength / postPhonemeLength), in seconds.</summary>
+    public const double MaxSilenceSeconds = 30;
+
+    /// <summary>
+    /// outputSamplingRate values accepted: the common rates (the editor offers 24000 / 44100 / 48000 / 88200 / 96000).
+    /// Any other rate is refused: resampling between unrelated rates needs a huge kernel (see AudioDsp.MaxKernelElements).
+    /// </summary>
+    public static readonly int[] OutputSampleRates = [8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000];
+
+    /// <summary>Most AudioQuery in one /multi_synthesis request.</summary>
+    public const int MaxMultiSynthesis = 100;
+
     public static void UseCors(WebApplication app) => app.Use(async (ctx, next) =>
     {
         string origin = ctx.Request.Headers.Origin.ToString();
@@ -129,11 +144,7 @@ internal static class VoicevoxApi
             if (StyleIdOf(r) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
             try
             {
-                switch (EngineOf(style))
-                {
-                    case LazyEngine lazy: await lazy.StartLoading(); break;
-                    case PendingEngine pending: await pending.Loading; break;
-                }
+                if (EngineOf(style) is { } engine) await ServerApp.LoadAsync(engine);
             }
             catch (Exception ex)
             {
@@ -145,12 +156,7 @@ internal static class VoicevoxApi
         app.MapGet("/is_initialized_speaker", (HttpRequest r) =>
         {
             if (StyleIdOf(r) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
-            return Results.Json(EngineOf(style) switch
-            {
-                LazyEngine lazy => lazy.Status == "loaded",
-                PendingEngine pending => pending.IsReady,
-                _ => true,
-            });
+            return Results.Json(EngineOf(style) is not { } engine || ServerApp.IsReady(engine));
         });
 
         app.MapPost("/audio_query", (HttpRequest r) =>
@@ -197,6 +203,7 @@ internal static class VoicevoxApi
         {
             if (StyleIdOf(ctx.Request) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
             if (await JsonNode.ParseAsync(ctx.Request.Body) is not JsonArray queries) return Detail(422, "AudioQuery のリストを送ってください。");
+            if (queries.Count > MaxMultiSynthesis) return Detail(422, $"一度に合成できる AudioQuery は {MaxMultiSynthesis} 個までです。");
             using var zip = new MemoryStream();
             using (var archive = new ZipArchive(zip, ZipArchiveMode.Create, leaveOpen: true))
             {
@@ -234,7 +241,14 @@ internal static class VoicevoxApi
                 for (int c = 0; c < first.Channels; c++)
                 {
                     var samples = audio.Samples[Math.Min(c, audio.Channels - 1)];
-                    channels[c].AddRange(audio.SampleRate == first.SampleRate ? samples : AudioDsp.Resample(samples, audio.SampleRate, first.SampleRate));
+                    try
+                    {
+                        channels[c].AddRange(audio.SampleRate == first.SampleRate ? samples : AudioDsp.Resample(samples, audio.SampleRate, first.SampleRate));
+                    }
+                    catch (ArgumentException ex)
+                    {
+                        return Detail(422, ex.Message);   // e.g. two unrelated sample rates (AudioDsp.MaxKernelElements)
+                    }
                 }
             }
             return Results.File(Wav(channels.Select(c => c.ToArray()).ToArray(), first!.SampleRate), "audio/wav");
@@ -280,12 +294,21 @@ internal static class VoicevoxApi
                 node is JsonValue v && v.TryGetValue<double>(out var d) ? d : fallback;
 
             string text = VoicevoxText.FromAccentPhrases(query["accent_phrases"]);
-            double speed = Math.Clamp(Num(query["speedScale"], 1.0), 0.25, 4.0);
-            double volume = Math.Max(0, Num(query["volumeScale"], 1.0));
-            double pre = Math.Max(0, Num(query["prePhonemeLength"], 0.1));
-            double post = Math.Max(0, Num(query["postPhonemeLength"], 0.1));
-            int outputRate = (int)Num(query["outputSamplingRate"], SampleRate);
-            if (outputRate is < 8000 or > 192000) return ([], Detail(422, $"outputSamplingRate {outputRate} には対応していません。"));
+            if (text.Length > ServerApp.MaxInputChars) return ([], Detail(422, $"文章は {ServerApp.MaxInputChars} 文字までです（{text.Length} 文字）。"));
+            double speed = Num(query["speedScale"], 1.0);
+            double volume = Num(query["volumeScale"], 1.0);
+            double pre = Num(query["prePhonemeLength"], 0.1);
+            double post = Num(query["postPhonemeLength"], 0.1);
+            double rateValue = Num(query["outputSamplingRate"], SampleRate);
+            if (!double.IsFinite(speed) || !double.IsFinite(volume) || volume < 0) return ([], Detail(422, "speedScale と volumeScale には 0 以上の数を指定してください。"));
+            speed = Math.Clamp(speed, 0.25, 4.0);
+            // Checked before anything is allocated: the silence is part of the answer, so an unbounded length would let
+            // one request take all of the memory.
+            if (!double.IsFinite(pre) || !double.IsFinite(post) || pre is < 0 or > MaxSilenceSeconds || post is < 0 or > MaxSilenceSeconds)
+                return ([], Detail(422, $"prePhonemeLength と postPhonemeLength は 0〜{MaxSilenceSeconds} 秒で指定してください。"));
+            if (!double.IsFinite(rateValue) || rateValue != Math.Floor(rateValue) || !OutputSampleRates.Contains((int)Math.Clamp(rateValue, 0, int.MaxValue)))
+                return ([], Detail(422, $"outputSamplingRate {rateValue.ToString(CultureInfo.InvariantCulture)} には対応していません（{string.Join(" / ", OutputSampleRates)} Hz）。"));
+            int outputRate = (int)rateValue;
             bool stereo = query["outputStereo"] is JsonValue sv && sv.TryGetValue<bool>(out var b) && b;
 
             var audio = new List<float>();
@@ -342,7 +365,17 @@ internal static class VoicevoxApi
             var mono = new float[(int)Math.Round(pre * rate) + audio.Count + (int)Math.Round(post * rate)];
             int at = (int)Math.Round(pre * rate);
             for (int i = 0; i < audio.Count; i++) mono[at + i] = (float)(audio[i] * volume);
-            if (outputRate != rate) mono = AudioDsp.Resample(mono, rate, outputRate);
+            if (outputRate != rate)
+            {
+                try
+                {
+                    mono = AudioDsp.Resample(mono, rate, outputRate);
+                }
+                catch (ArgumentException ex)
+                {
+                    return ([], Detail(422, ex.Message));
+                }
+            }
             o.Log($"[voicevox] style={style.Id} ({style.Voice.Id} / {style.ModelId}) chars={text.Length} " +
                   $"audio={audio.Count / (double)rate:F2}s took={sw.Elapsed.TotalSeconds:F2}s");
             return (Wav(stereo ? [mono, mono] : [mono], outputRate), null);
