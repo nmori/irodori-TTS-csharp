@@ -8,6 +8,13 @@ namespace IrodoriTts.Audio;
 public static class AudioDsp
 {
     /// <summary>
+    /// Largest resampling kernel (phases × taps) <see cref="Resample"/> builds: 16M floats, 64 MB. The kernel grows with
+    /// the rates divided by their greatest common divisor, so two unrelated rates (48000 → 16001 Hz) would need
+    /// gigabytes; every pair of common rates (8 kHz … 192 kHz, 11025 / 22050 / 44100 / 88200 Hz included) stays far below.
+    /// </summary>
+    public const long MaxKernelElements = 16L * 1024 * 1024;
+
+    /// <summary>
     /// Resample a mono waveform. Matches torchaudio's default
     /// (<c>lowpass_filter_width=6, rolloff=0.99, sinc_interp_hann</c>) computed in float32.
     /// </summary>
@@ -30,6 +37,10 @@ public static class AudioDsp
         double baseFreq = Math.Min(orig, target) * rolloff;
         int width = (int)Math.Ceiling(lowpassFilterWidth * orig / baseFreq);
         int kernelLen = 2 * width + orig;
+        if ((long)target * kernelLen > MaxKernelElements)
+        {
+            throw new ArgumentException($"Resampling {origFreq} Hz to {newFreq} Hz is not supported (use a common sample rate).");
+        }
 
         // kernels[phase, j]: same float32 arithmetic as torchaudio._get_sinc_resample_kernel.
         var kernels = new float[target, kernelLen];

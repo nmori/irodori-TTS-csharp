@@ -47,6 +47,12 @@ internal static class VoicevoxApi
     /// <summary>Longest silence before or after the speech (prePhonemeLength / postPhonemeLength), in seconds.</summary>
     public const double MaxSilenceSeconds = 30;
 
+    /// <summary>
+    /// outputSamplingRate values accepted: the common rates (the editor offers 24000 / 44100 / 48000 / 88200 / 96000).
+    /// Any other rate is refused: resampling between unrelated rates needs a huge kernel (see AudioDsp.MaxKernelElements).
+    /// </summary>
+    public static readonly int[] OutputSampleRates = [8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000];
+
     /// <summary>Most AudioQuery in one /multi_synthesis request.</summary>
     public const int MaxMultiSynthesis = 100;
 
@@ -235,7 +241,14 @@ internal static class VoicevoxApi
                 for (int c = 0; c < first.Channels; c++)
                 {
                     var samples = audio.Samples[Math.Min(c, audio.Channels - 1)];
-                    channels[c].AddRange(audio.SampleRate == first.SampleRate ? samples : AudioDsp.Resample(samples, audio.SampleRate, first.SampleRate));
+                    try
+                    {
+                        channels[c].AddRange(audio.SampleRate == first.SampleRate ? samples : AudioDsp.Resample(samples, audio.SampleRate, first.SampleRate));
+                    }
+                    catch (ArgumentException ex)
+                    {
+                        return Detail(422, ex.Message);   // e.g. two unrelated sample rates (AudioDsp.MaxKernelElements)
+                    }
                 }
             }
             return Results.File(Wav(channels.Select(c => c.ToArray()).ToArray(), first!.SampleRate), "audio/wav");
@@ -293,8 +306,8 @@ internal static class VoicevoxApi
             // one request take all of the memory.
             if (!double.IsFinite(pre) || !double.IsFinite(post) || pre is < 0 or > MaxSilenceSeconds || post is < 0 or > MaxSilenceSeconds)
                 return ([], Detail(422, $"prePhonemeLength と postPhonemeLength は 0〜{MaxSilenceSeconds} 秒で指定してください。"));
-            if (!double.IsFinite(rateValue) || rateValue is < 8000 or > 192000)
-                return ([], Detail(422, $"outputSamplingRate {rateValue.ToString(CultureInfo.InvariantCulture)} には対応していません。"));
+            if (!double.IsFinite(rateValue) || rateValue != Math.Floor(rateValue) || !OutputSampleRates.Contains((int)Math.Clamp(rateValue, 0, int.MaxValue)))
+                return ([], Detail(422, $"outputSamplingRate {rateValue.ToString(CultureInfo.InvariantCulture)} には対応していません（{string.Join(" / ", OutputSampleRates)} Hz）。"));
             int outputRate = (int)rateValue;
             bool stereo = query["outputStereo"] is JsonValue sv && sv.TryGetValue<bool>(out var b) && b;
 
@@ -352,7 +365,17 @@ internal static class VoicevoxApi
             var mono = new float[(int)Math.Round(pre * rate) + audio.Count + (int)Math.Round(post * rate)];
             int at = (int)Math.Round(pre * rate);
             for (int i = 0; i < audio.Count; i++) mono[at + i] = (float)(audio[i] * volume);
-            if (outputRate != rate) mono = AudioDsp.Resample(mono, rate, outputRate);
+            if (outputRate != rate)
+            {
+                try
+                {
+                    mono = AudioDsp.Resample(mono, rate, outputRate);
+                }
+                catch (ArgumentException ex)
+                {
+                    return ([], Detail(422, ex.Message));
+                }
+            }
             o.Log($"[voicevox] style={style.Id} ({style.Voice.Id} / {style.ModelId}) chars={text.Length} " +
                   $"audio={audio.Count / (double)rate:F2}s took={sw.Elapsed.TotalSeconds:F2}s");
             return (Wav(stereo ? [mono, mono] : [mono], outputRate), null);

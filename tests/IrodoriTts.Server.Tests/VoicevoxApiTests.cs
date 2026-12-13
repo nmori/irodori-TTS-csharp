@@ -238,6 +238,9 @@ public class VoicevoxApiTests
     [InlineData("prePhonemeLength", -1.0)]
     [InlineData("volumeScale", -1.0)]
     [InlineData("outputSamplingRate", 1e12)]
+    [InlineData("outputSamplingRate", 16001.0)]   // would need a multi-GB resampling kernel
+    [InlineData("outputSamplingRate", 48001.0)]
+    [InlineData("outputSamplingRate", 44100.5)]
     public async Task OutOfRangeSettings_Are422(string key, double value)
     {
         await using var s = await Start();
@@ -283,6 +286,23 @@ public class VoicevoxApiTests
         Assert.Equal(HttpStatusCode.OK, (await synthesis).StatusCode);
         Assert.Single(fake.Requests);
         Assert.True(JsonNode.Parse(await s.Client.GetStringAsync($"/is_initialized_speaker?speaker={style}"))!.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task ConnectWaves_RefusesUnrelatedSampleRates()
+    {
+        await using var s = await Start();
+        string Wav(int rate)
+        {
+            using var m = new MemoryStream();
+            WavFile.WritePcm16(m, [new float[100]], rate);
+            return Convert.ToBase64String(m.ToArray());
+        }
+        var r = await s.PostJsonAsync("/connect_waves", new JsonArray(Wav(48000), Wav(16001)).ToJsonString());
+        Assert.Equal((HttpStatusCode)422, r.StatusCode);
+        // Common rates still mix.
+        r = await s.PostJsonAsync("/connect_waves", new JsonArray(Wav(48000), Wav(44100)).ToJsonString());
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
     }
 
     [Fact]
