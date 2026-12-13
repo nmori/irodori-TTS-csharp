@@ -47,15 +47,18 @@ internal static class Cli
           --onnx-dir <DIR>             Output of tools/onnx_export/export_onnx.py
           --onnx-device <D>            webgpu (default) | cpu
           --onnx-encoders-on-cpu       Run text/speaker encoders on the CPU (saves ~1.5 GB GPU memory)
-          --onnx-decoder-fp32          Do not use dacvae_decoder_fp16.onnx on WebGPU (slower, bit-exact fp32 decoder)
+          --onnx-decoder-fp32          Decode with dacvae_decoder.onnx: not the fp16 one on WebGPU, nor the int8 decoder
+                                       on the CPU (slower, bit-exact fp32 decoder)
           --onnx-dit-float             Do not use the int8 DiT (dit_*_int8.onnx) on the CPU (about 2x slower steps)
           --webgpu-power <P>           high-performance (default) | low-power (integrated GPU)
 
         Runtime (torch backend):
           --model-device <DEV>         cpu | cuda | cuda:N (default: cuda if available, else cpu)
-          --model-precision <P>        fp32 | tf32 | bf16 | auto (default fp32; auto = bf16 on CUDA)
+          --model-precision <P>        fp32 | tf32 | bf16 | int8 | auto (default fp32; auto = bf16 on CUDA)
                                tf32: fp32 weights, TF32 matmuls on CUDA (RF ~25% faster, audio almost the same)
                                bf16: faster still, but may render the sentence differently
+                               int8: the CPU only, the DiT's linear layers multiply in int8
+                                     (AVX-VNNI; fp32 on a CPU without it)
           --codec-device <DEV>         Default: same as --model-device
           --codec-precision <P>        fp32 | bf16 | int8 (default fp32). int8: the CPU only, decodes with int8
                                        convolutions (AVX-VNNI; fp32 on a CPU without it)

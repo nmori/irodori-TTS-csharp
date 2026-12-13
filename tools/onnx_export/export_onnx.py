@@ -20,6 +20,8 @@ Output directory layout (what IrodoriTts.Onnx expects):
     dacvae_encoder.onnx          waveform -> posterior-mean latent                    (fp32)
     dacvae_decoder.onnx          latent -> waveform                                   (fp32)
     dacvae_decoder_fp16.onnx     the same in fp16 (float32 in / out), used on WebGPU  (unless --no-decoder-fp16)
+    dacvae_decoder_weights.safetensors  the decoder's weights (weight norm applied; convolutions in fp16) for the
+                                 runtime's own int8 decoder on the CPU                (unless --no-decoder-int8)
 
 Only pretrained-text-encoder checkpoints (v4 family) are supported.
 """
@@ -149,11 +151,13 @@ def main() -> None:
                     help="Also export dit_step.onnx (projects the context K/V in every step; for older runtimes)")
     ap.add_argument("--no-decoder-fp16", action="store_true",
                     help="Do not export dacvae_decoder_fp16.onnx (the fp16 decoder the runtime prefers on WebGPU)")
+    ap.add_argument("--no-decoder-int8", action="store_true",
+                    help="Do not write dacvae_decoder_weights.safetensors (the weights of the int8 decoder the runtime prefers on the CPU)")
     ap.add_argument("--no-dit-int8", action="store_true",
                     help="Do not export dit_context_int8.onnx / dit_step_kv_int8.onnx (the int8 DiT the runtime prefers on the CPU)")
     ap.add_argument("--opset", type=int, default=20)
     ap.add_argument("--only", nargs="*", default=None,
-                    help="Export only these graphs (text_encoder speaker_encoder duration dit_context dit_step_kv dit_step dacvae_decoder dacvae_decoder_fp16 dacvae_encoder); a DiT graph also selects its int8 twin")
+                    help="Export only these graphs (text_encoder speaker_encoder duration dit_context dit_step_kv dit_step dacvae_decoder dacvae_decoder_fp16 dacvae_encoder); a DiT graph also selects its int8 twin, dacvae_decoder its fp16 twin and its weights for the int8 decoder")
     args = ap.parse_args()
     sys.path.insert(0, args.irodori_repo)
 
@@ -565,6 +569,24 @@ def main() -> None:
     for mod in dac.modules():
         if hasattr(mod, "weight_g"):
             torch.nn.utils.remove_weight_norm(mod)
+
+    if not args.no_decoder_int8 and (not args.only or "dacvae_decoder" in args.only):
+        # The weights the runtime's int8 decoder (IrodoriTts.Codec.Int8Decoder) reads by these names: the
+        # bottleneck's output projection, the input convolution, each upsampling block's Snake and transposed
+        # convolution and its residual units (block.4, .5 and .8; the others are the watermark path), and the
+        # output Snake and convolution. Convolution weights in fp16 (the decoder rounds them to 8 bits per output
+        # channel), the rest in float32.
+        import re
+        from safetensors.torch import save_file
+        keep = re.compile(r"^(quantizer\.out_proj\.|decoder\.model\.0\.|decoder\.model\.\d+\.block\.[01458]\.|decoder\.wm_model\.encoder_block\.pre\.[01]\.)")
+        tensors = {}
+        for key, value in dac.state_dict().items():
+            if keep.match(key):
+                big = key.endswith(".weight") and not key.startswith("decoder.wm_model.")
+                tensors[key] = value.detach().to(torch.float16 if big else torch.float32).contiguous()
+        save_file(tensors, str(out / "dacvae_decoder_weights.safetensors"))
+        size = sum(t.numel() * t.element_size() for t in tensors.values())
+        print(f"[export] dacvae_decoder_weights.safetensors ({len(tensors)} tensors, {size / 2**20:.0f} MB)", flush=True)
 
     class Decoder(torch.nn.Module):
         def __init__(self):

@@ -94,6 +94,41 @@ public class Int8CodecTests
     }
 
     [Fact]
+    public void Int8DecoderFindsTheLayersByTheirNames()
+    {
+        Assert.SkipUnless(Int8Conv1d.Accelerated, "This CPU has no AVX-VNNI.");
+        using var _ = torch.NewDisposeScope();
+        // A small DACVAE with random weights: two upsampling blocks of stride 2 (hop 4).
+        var model = new DacVaeModel(new DacVaeConfig
+        {
+            EncoderDim = 8, EncoderRates = [2, 2], LatentDim = 64, DecoderDim = 128, DecoderRates = [2, 2], CodebookDim = 32,
+        });
+        torch.manual_seed(9);
+        using (torch.no_grad())
+        {
+            foreach (var (name, p) in model.named_parameters())
+            {
+                if (name.EndsWith("weight_v")) p.copy_(torch.randn(p.shape));
+                else if (name.EndsWith("bias")) p.copy_(torch.randn(p.shape) * 0.1);
+                else if (name.EndsWith("alpha")) p.copy_(torch.rand(p.shape) + 0.5);
+            }
+        }
+        var decoder = Int8Decoder.FromModel(model);
+        Assert.Equal(4, decoder.HopLength);
+        Assert.Equal(32, decoder.LatentDim);
+        int frames = 30;
+        var latent = torch.randn(1, frames, 32);
+        torch.Tensor reference;
+        using (torch.no_grad()) reference = model.Decode(latent.transpose(1, 2)).reshape(-1);
+        var got = torch.tensor(decoder.Decode(latent.contiguous().data<float>().ToArray(), frames));
+        Assert.Equal(reference.shape, got.shape);
+        double snr = 10 * Math.Log10(reference.pow(2).sum().item<float>() / (reference - got).pow(2).sum().item<float>());
+        // 19 dB: random weights pass the 8-bit rounding on with less margin than trained ones. A layer taken from the
+        // wrong place, or in the wrong layout, leaves nothing in common (about 0 dB).
+        Assert.True(snr > 15, $"SNR {snr:F1} dB");
+    }
+
+    [Fact]
     public void Int8DecoderStaysCloseToTheFloatDecoder()
     {
         var weights = Environment.GetEnvironmentVariable("IRODORI_TEST_CODEC");

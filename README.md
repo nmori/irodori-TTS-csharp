@@ -279,16 +279,19 @@ VRAM が 6〜8 GB の GPU では `--model-precision bf16` を推奨します。
   GPU + bf16 では、CPU 側で fp32 の重みを一度全部持つこともなくなりました（v4-Large で 13 GB → 6.6 GB）。
   meta デバイスの指定はスレッドごとなので（`Model/ModelInit.cs`）、別のスレッドの合成には影響しません
 
-### CPU での int8（`--codec-precision int8` と ONNX の int8 DiT）
+### CPU での int8（`--codec-precision int8`、`--model-precision int8` と ONNX の int8）
 
-CPU で時間の大半を占める 2 か所を、8 ビットの整数の積で計算できます。音声は fp32 と少し変わります。
-i7-13700H（14 スレッド、AVX-VNNI）で、8 文（53 秒分の音声、参照音声あり）を合成した実測です（2026-12-14）。
+CPU で時間の大半を占めるコーデックのデコードと DiT を、8 ビットの整数の積で計算できます。音声は fp32 と少し変わります。
+i7-13700H（14 スレッド、AVX-VNNI）で、8 文（51〜53 秒分の音声、参照音声あり）を合成した実測です（2026-12-14）。
 
 | | fp32 | int8 |
 | --- | --- | --- |
 | v5-Small-MF（TorchSharp）: デコード | 23.9〜24.0 秒 | **5.8〜6.0 秒**（`--codec-precision int8`） |
-| 同: 合計の RTFx（1 秒で何秒分の音声を作れるか） | 1.40 | **2.61** |
+| 同: サンプリング（デコーダーは int8） | 11.9〜12.1 秒 | **7.0〜7.9 秒**（`--model-precision int8`） |
+| 同: 合計の RTFx（1 秒で何秒分の音声を作れるか） | 1.40 | 2.59〜2.63（デコーダーのみ）→ **3.27〜3.59**（両方） |
 | v4.1-Small-MF（ONNX / CPU）: サンプリング | 7.3〜7.7 秒 | **4.1 秒**（int8 の DiT） |
+| 同: デコード（DiT は int8） | 23.8〜24.0 秒 | **5.1〜5.4 秒**（int8 のデコーダー） |
+| 同: 合計の RTFx | 1.76〜1.78 | **5.0〜5.3** |
 | v4.1-Small（ONNX / CPU, RF 40 ステップ）: サンプリング | 144.8 秒（DiT fp16） | **69.0 秒** |
 
 - **`--codec-precision int8`**（TorchSharp、CPU のみ。`RuntimeOptions.CodecPrecision = "int8"`）: コーデックのデコーダーを、
@@ -298,12 +301,24 @@ i7-13700H（14 スレッド、AVX-VNNI）で、8 文（53 秒分の音声、参�
   - fp32 のデコーダーとの差は SNR 約 32 dB です。最後のブロック（48 kHz、96 チャンネル）だけは入力を 2 段（約 16 ビット）で
     表します。8 ビットでは、音声にほとんど成分のない 16〜20 kHz に量子化の雑音が乗り、fp32 より 4〜7 dB 大きくなっていました
     （2 段にすると +0.3 dB 以内）
-  - AVX-VNNI のない CPU（第 11 世代以前の Intel Core、Zen 4 以前の AMD など）では、ログに書いて fp32 でデコードします
   - デコードを繰り返すあいだ、最長の文の大きさの作業領域（10 秒の区切りで約 0.5 GB）を持ち続けます
+- **`--model-precision int8`**（TorchSharp、CPU のみ。`RuntimeOptions.ModelPrecision = "int8"`）: 拡散ブロックの Linear のうち、
+  毎ステップ対象フレームに掛かるもの（アテンションの q / k / v / gate / 出力と MLP）を同じ int8 の積（`Linear.UseCpuInt8`）で
+  計算します。重みは出力行ごとに 8 ビットにして fp32 の重みは捨てます（int8 量子化チェックポイントなら、その値をそのまま使います）。
+  入力は行ごとに 8 ビット、MLP の出力射影（w2）の入力だけは 2 段です。条件の K/V の射影やテキストエンコーダーは fp32 のままです
+  - サンプリングの道筋が少し変わるので、同じ文の少し違うテイクになります。fp32 との log-mel の差は平均 1.05 dB で、
+    ONNX の int8 の DiT（1.27 dB）と同じくらいです。全部の入力を 2 段にしても 1.02 dB で、残りは重みの丸めによるものです
+  - v5-Small-Quantized（int8、RF）でも使えます（8 ステップで、サンプリングが 42.9 秒 → 22.4 秒）
 - **int8 の DiT**（ONNX、CPU）: `export_onnx.py` が `dit_context_int8.onnx` と `dit_step_kv_int8.onnx` も書き出し（重みは int8、
   入力は呼び出しごとに量子化）、CPU で実行するときはそれを使います（`--onnx-dit-float` / `OnnxRuntimeOptions.DitInt8 = false` で無効。
   WebGPU では使いません）。アテンションの積は fp32 のままです。サンプリングの道筋が変わるので、同じ文の別のテイクのような音声になります。
   以前に書き出したフォルダでは `export_onnx.py --only dit_context dit_step_kv` で書き出し直すと使えます
+- **int8 のデコーダー**（ONNX、CPU）: `export_onnx.py` が `dacvae_decoder_weights.safetensors`（weight norm を適用したデコーダーの
+  重み。畳み込みは fp16 で 131 MB）も書き出し、CPU で実行するときは `dacvae_decoder.onnx` の代わりに上と同じ int8 のデコーダーを
+  使います（`--onnx-decoder-fp32` / `OnnxRuntimeOptions.DecoderInt8 = false` で無効）。ONNX Runtime の fp32 のデコーダーとの差は
+  SNR 約 30 dB です。以前に書き出したフォルダでは `export_onnx.py --only dacvae_decoder` で書き出し直すと使えます
+- AVX-VNNI のない CPU（第 11 世代以前の Intel Core、Zen 4 以前の AMD など）では、int8 を指定しても（ログに書いて）fp32 で計算します。
+  ONNX の int8 の DiT だけは ONNX Runtime の実装なので、AVX2 の CPU でも動きます
 
 参考にした [irodori-cpu](https://github.com/nyosegawa/irodori-cpu)（AVX-512 の C++ 実装）の記録でも、f32 のままでは CPU の
 積和の上限の 7〜8 割に達していて伸びしろが少なく、int8 で上限そのものを上げていました。この PC でも、LibTorch の fp32 の
@@ -460,6 +475,7 @@ CUDA の GPU では、モデルを読み込む前の空きメモリを予算と�
 | 終了コード `3` | ポートが使われている。モデルを読む前に確かめて、すぐ終わります。起動する側は別のポートで起動し直せます |
 | 終了コード `1` | オプションやモデルの指定の誤り（理由は標準エラー / ログ） |
 | `--model-precision tf32` / `bf16` | CPU で動くことになったときは fp32 で動きます（起動する側は CUDA が使えるかを事前に知れないため） |
+| `--model-precision int8` | 逆に CUDA で動くことになったときは fp32 で動きます（AVX-VNNI のない CPU でも fp32） |
 | ウォームアップ | GPU では、待ち受けを始めてから裏で 1 回合成します（`--no-warmup` で無効）。その後、声フォルダの全部の声の参照音声を処理します |
 | `/health` | 起動の進み具合（`models[].status`、`onnx_model.state`）を UI に出すのに使えます |
 

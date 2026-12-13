@@ -40,9 +40,10 @@ irodori-tts-server (Irodori-TTS の C# 版) が ONNX Runtime + WebGPU / CPU で�
   irodori-tts-server --backend onnx --onnx-dir <展開先>\\{folder}
 
 中身は次のモデルの重みを ONNX 形式に変換したものです (tools/onnx_export/export_onnx.py, {tool})。
-重みの値は変えていません。
+重みの値は変えていません。ただし名前に _int8 / _fp16 が付くものと dacvae_decoder_weights.safetensors の
+畳み込みの重みは、精度を落として (int8 / fp16 に丸めて) あります。
 
-  * dit_context, dit_step_kv (以前の書き出しでは dit_step), duration, speaker_encoder
+  * dit_context, dit_step_kv (以前の書き出しでは dit_step) とその int8 版, duration, speaker_encoder
       元: {model} (Aratako)
       MIT License -> Irodori-TTS_MIT.txt
       https://huggingface.co/{model}
@@ -50,7 +51,7 @@ irodori-tts-server (Irodori-TTS の C# 版) が ONNX Runtime + WebGPU / CPU で�
       元: sbintuitions/modernbert-ja-310m (SB Intuitions) と {model} の射影層 (Aratako)
       MIT License -> modernbert-ja-310m_MIT.txt, Irodori-TTS_MIT.txt
       https://huggingface.co/sbintuitions/modernbert-ja-310m
-  * dacvae_decoder, dacvae_decoder_fp16, dacvae_encoder
+  * dacvae_decoder, dacvae_decoder_fp16, dacvae_decoder_weights.safetensors, dacvae_encoder
       元: Aratako/Semantic-DACVAE-Japanese-32dim (Aratako, MIT License -> Irodori-TTS_MIT.txt)
           さらにその元: facebook/dacvae-watermarked (Meta, Apache License 2.0 -> DACVAE_Apache-2.0.txt)
       https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim
@@ -68,7 +69,8 @@ GitHub のコードの LICENSE が Apache-2.0 です。同じページの本文�
 
 ----------------------------------------------------------------------------------------------------
 Irodori-TTS ONNX model ({id}, {version}) for irodori-tts-server (ONNX Runtime + WebGPU / CPU).
-The weights of the models listed above, converted to ONNX without changing their values.
+The weights of the models listed above, converted to ONNX without changing their values (except the
+_int8 / _fp16 files and the convolution weights in dacvae_decoder_weights.safetensors, rounded to int8 / fp16).
 Licenses: MIT (Aratako; SB Intuitions) and Apache-2.0 (Meta, DACVAE) - see the files in this folder.
 The model card's ethical restrictions apply: no voice cloning or impersonation without explicit consent,
 no deceptive deepfakes or misinformation; users are responsible for lawful use.

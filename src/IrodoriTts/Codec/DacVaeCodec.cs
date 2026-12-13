@@ -145,7 +145,7 @@ public sealed class DacVaeCodec : IDisposable
             throw new InvalidOperationException("The int8 decoder runs on the CPU from a float32 codec.");
         }
         if (!Int8Conv1d.Accelerated) return false;
-        _int8 ??= new Int8Decoder(_model);
+        _int8 ??= Int8Decoder.FromModel(_model);
         return true;
     }
 

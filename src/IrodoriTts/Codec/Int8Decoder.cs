@@ -16,7 +16,7 @@ namespace IrodoriTts.Codec;
 /// of each convolution's weights and inputs to 8 bits.
 /// Not thread-safe: one decode at a time (as <see cref="DacVaeCodec"/>).
 /// </remarks>
-internal sealed class Int8Decoder
+public sealed class Int8Decoder
 {
     private readonly int _latentDim, _hop;
     private readonly Int8Conv1d _outProj, _input;
@@ -31,66 +31,118 @@ internal sealed class Int8Decoder
     private readonly QuantizedRows _q = new();
 
     /// <summary>Use the plain (non-VNNI) kernels: the reference in tests.</summary>
-    public bool Plain { get; set; }
+    internal bool Plain { get; set; }
+
+    /// <summary>
+    /// Whether this CPU runs the decoder at speed (it has AVX-VNNI). Without it the plain kernels give the same
+    /// result, far slower than LibTorch's or ONNX Runtime's float32 decoder.
+    /// </summary>
+    public static bool Supported => Int8Conv1d.Accelerated;
 
     private sealed record Snake(float[] Alpha, float[] InvAlpha);
     private sealed record Unit(Snake Snake1, Int8Conv1d Conv1, Snake Snake2, Int8Conv1d Conv2);
     private sealed record Block(Snake Snake, Int8Conv1d Upsample, int Stride, int OutChannels, int Crop, Unit[] Units);
 
-    public Int8Decoder(DacVaeModel model)
+    /// <summary>A weight of the decoder by its PyTorch state-dict name, with weight norm already applied.</summary>
+    public delegate float[] WeightSource(string key, out long[] shape);
+
+    /// <summary>
+    /// The decoder from its weights by their PyTorch names (<c>quantizer.out_proj</c>, <c>decoder.model.*</c>,
+    /// <c>decoder.wm_model.encoder_block.pre.0 / .1</c>); the sizes and strides come from their shapes.
+    /// </summary>
+    public Int8Decoder(WeightSource weights)
     {
-        _latentDim = model.Config.CodebookDim;
-        _hop = model.Config.HopLength;
-        _outProj = Conv(model.Bottleneck.OutProjConv);
-        var (input, blocks) = model.DecoderModule.Layers;
-        _input = Conv(input);
-        _blocks = blocks.Select(b =>
+        float[] W(string key, out long[] shape) => weights(key, out shape);
+        float[] V(string key) => weights(key, out _);
+        _outProj = Conv(W("quantizer.out_proj.weight", out var pshape), V("quantizer.out_proj.bias"), pshape, 1);
+        _latentDim = (int)pshape[1];
+        _input = Conv(W("decoder.model.0.weight", out var ishape), V("decoder.model.0.bias"), ishape, 1);
+        var blocks = new List<Block>();
+        for (int i = 1; ; i++)
         {
-            var up = b.Upsample;
-            var w = up.WeightCpu(out var shape); // [in][out][2s]
-            int cin = (int)shape[0], cout = (int)shape[1], s = up.Stride;
-            if (shape[2] != 2 * s) throw new NotSupportedException($"Unexpected upsampling kernel {shape[2]} for stride {s}.");
-            return new Block(SnakeOf(b.Snake), Polyphase(w, up.BiasCpu(), cin, cout, s), s, cout, up.Padding,
-                b.Units.Select(u =>
-                {
-                    var (s1, c1, s2, c2) = u.Parts;
-                    return new Unit(SnakeOf(s1), Conv(c1), SnakeOf(s2), Conv(c2));
-                }).ToArray());
-        }).ToArray();
-        foreach (var b in _blocks)
-        {
-            // Rows (n + 1) * s - 2 * crop must be n * s for the frames to line up with the hop.
-            if (2 * b.Crop != b.Stride) throw new NotSupportedException($"Unexpected upsampling padding {b.Crop} for stride {b.Stride}.");
+            string b = $"decoder.model.{i}.block";
+            long[] ushape;
+            float[] uw;
+            try { uw = W($"{b}.1.weight", out ushape); }
+            catch (KeyNotFoundException) { break; }
+            int cin = (int)ushape[0], cout = (int)ushape[1], s = (int)ushape[2] / 2; // [in][out][2s]
+            if (ushape[2] != 2 * s || s % 2 != 0)
+            {
+                throw new NotSupportedException($"Unexpected upsampling kernel {ushape[2]} in decoder block {i}.");
+            }
+            // The residual units are block.4, .5 and .8 (the others are the watermark path), dilations 1, 3, 9.
+            var units = new[] { (4, 1), (5, 3), (8, 9) }.Select(u =>
+            {
+                string r = $"{b}.{u.Item1}.block";
+                return new Unit(
+                    SnakeOf(V($"{r}.0.alpha")),
+                    Conv(W($"{r}.1.weight", out var c1), V($"{r}.1.bias"), c1, u.Item2),
+                    SnakeOf(V($"{r}.2.alpha")),
+                    Conv(W($"{r}.3.weight", out var c2), V($"{r}.3.bias"), c2, 1));
+            }).ToArray();
+            // ConvTranspose1d's padding (stride + 1) / 2 crops s / 2 rows on each side for an even stride.
+            blocks.Add(new Block(SnakeOf(V($"{b}.0.alpha")), Polyphase(uw, V($"{b}.1.bias"), cin, cout, s), s, cout, s / 2, units));
         }
-        var (outSnake, outConv) = model.DecoderModule.Output.Parts;
-        _outSnake = SnakeOf(outSnake);
-        var ow = outConv.WeightCpu(out var oshape); // [1][C][k]
-        if (oshape[0] != 1) throw new NotSupportedException("Expected a mono output convolution.");
+        if (blocks.Count == 0) throw new InvalidDataException("The decoder weights have no upsampling blocks.");
+        _blocks = blocks.ToArray();
+        _hop = _blocks.Aggregate(1, (h, b) => h * b.Stride);
+        const string pre = "decoder.wm_model.encoder_block.pre";
+        _outSnake = SnakeOf(V($"{pre}.0.alpha"));
+        var ow = W($"{pre}.1.weight", out var oshape); // [1][C][k]
+        if (oshape[0] != 1 || oshape[2] % 2 != 1) throw new NotSupportedException("Expected a mono output convolution with an odd kernel.");
         _outChannels = (int)oshape[1];
         _outKernel = (int)oshape[2];
-        if (outConv.Padding * 2 != _outKernel - 1 || outConv.Dilation != 1) throw new NotSupportedException("Unexpected output convolution.");
         _outWeight = new float[_outKernel * _outChannels];
         for (int k = 0; k < _outKernel; k++)
             for (int c = 0; c < _outChannels; c++) _outWeight[k * _outChannels + c] = ow[c * _outKernel + k];
-        _outBias = outConv.BiasCpu()[0];
+        _outBias = V($"{pre}.1.bias")[0];
     }
+
+    /// <summary>The decoder of a loaded codec (its weights read once from the model's modules).</summary>
+    internal static Int8Decoder FromModel(DacVaeModel model)
+    {
+        var weights = new Dictionary<string, (float[] Data, long[] Shape)>(StringComparer.Ordinal);
+        foreach (var (name, module) in model.named_modules())
+        {
+            if (!name.StartsWith("decoder.", StringComparison.Ordinal) && name != "quantizer.out_proj") continue;
+            switch (module)
+            {
+                case NormConvBase conv:
+                    var w = conv.WeightCpu(out var shape);
+                    weights[name + ".weight"] = (w, shape);
+                    weights[name + ".bias"] = (conv.BiasCpu(), [shape[0]]);
+                    break;
+                case Snake1d snake:
+                    var a = snake.AlphaCpu();
+                    weights[name + ".alpha"] = (a, [a.Length]);
+                    break;
+            }
+        }
+        return new Int8Decoder((string key, out long[] shape) =>
+        {
+            var (data, s) = weights[key];
+            shape = s;
+            return data;
+        });
+    }
+
+    /// <summary>Hop length: output samples per latent frame.</summary>
+    public int HopLength => _hop;
+
+    /// <summary>Latent channels per frame.</summary>
+    public int LatentDim => _latentDim;
 
     /// <summary>Bytes held by the packed weights.</summary>
     public long WeightBytes =>
         _outProj.Bytes + _input.Bytes + _blocks.Sum(b => b.Upsample.Bytes + b.Units.Sum(u => u.Conv1.Bytes + u.Conv2.Bytes));
 
-    private static Snake SnakeOf(Snake1d s)
-    {
-        var a = s.AlphaCpu();
-        return new Snake(a, a.Select(v => (float)(1.0 / (v + 1e-9))).ToArray());
-    }
+    private static Snake SnakeOf(float[] alpha) => new(alpha, alpha.Select(v => (float)(1.0 / (v + 1e-9))).ToArray());
 
-    private static Int8Conv1d Conv(NormConv1d c)
+    /// <summary>A stride-1 Conv1d, [out][in][k], padded by (k - 1) * dilation / 2 on each side.</summary>
+    private static Int8Conv1d Conv(float[] w, float[] bias, long[] shape, int dilation)
     {
-        var w = c.WeightCpu(out var shape); // [out][in][k]
-        if (c.Stride != 1) throw new NotSupportedException("Strided convolutions are not used by the decoder.");
-        int k = (int)shape[2];
-        return new Int8Conv1d(w, c.BiasCpu(), (int)shape[0], (int)shape[1], k, c.Dilation, c.Padding, c.Padding);
+        int k = (int)shape[2], pad = (k - 1) * dilation / 2;
+        return new Int8Conv1d(w, bias, (int)shape[0], (int)shape[1], k, dilation, pad, pad);
     }
 
     /// <summary>

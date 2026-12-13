@@ -124,6 +124,7 @@ public sealed class InferenceRuntimeV5 : IDisposable
         }
         model.eval();
         model.to(modelDevice);
+        if (InferenceRuntime.IsInt8(options.ModelPrecision)) Linear.UseCpuInt8(model, InferenceRuntime.Int8Layers, InferenceRuntime.Int8TwoPlaneLayers);
 
         var tokenizerDir = options.TokenizerDirectory ?? ResolveTokenizerDirectory(options.Checkpoint)
             ?? throw new FileNotFoundException(

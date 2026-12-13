@@ -11,6 +11,7 @@ public class PrecisionTests
     [InlineData(" TF32 ", "cuda", ScalarType.Float32)]
     [InlineData("bf16", "cuda", ScalarType.BFloat16)]
     [InlineData("fp32", "cpu", ScalarType.Float32)]
+    [InlineData("int8", "cpu", ScalarType.Float32)]  // float32 weights, packed to int8 after loading
     public void ResolvesTheWeightType(string precision, string device, ScalarType expected)
     {
         // A Device value only: torch.device("cuda") would initialise CUDA, which the CPU test build does not have.
@@ -28,10 +29,17 @@ public class PrecisionTests
     }
 
     [Fact]
+    public void Int8RunsOnTheCpuOnly()
+    {
+        var ex = Assert.Throws<ArgumentException>(() => InferenceRuntime.ResolveDType("int8", new Device(DeviceType.CUDA, 0)));
+        Assert.Contains("CPU only", ex.Message);
+    }
+
+    [Fact]
     public void UnknownPrecisionListsTheChoices()
     {
         var ex = Assert.Throws<ArgumentException>(() => InferenceRuntime.ResolveDType("fp16", torch.CPU));
-        Assert.Contains("fp32, tf32 or bf16", ex.Message);
+        Assert.Contains("fp32, tf32, bf16 or int8", ex.Message);
     }
 
     [Fact]

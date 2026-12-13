@@ -166,6 +166,34 @@ internal sealed unsafe class Int8Conv1d
     /// <param name="weight">Float weights as [out][in][tap] (torch's Conv1d layout).</param>
     public Int8Conv1d(ReadOnlySpan<float> weight, ReadOnlySpan<float> bias, int outChannels, int inChannels, int kernel,
         int dilation, int padLeft, int padRight)
+        : this(bias, outChannels, inChannels, kernel, dilation, padLeft, padRight)
+    {
+        var q = new sbyte[inChannels];
+        for (int k = 0; k < kernel; k++)
+        {
+            for (int co = 0; co < outChannels; co++)
+            {
+                float max = 0;
+                for (int ci = 0; ci < inChannels; ci++) max = MathF.Max(max, MathF.Abs(weight[(co * inChannels + ci) * kernel + k]));
+                float inv = max == 0 ? 0 : 127f / max;
+                for (int ci = 0; ci < inChannels; ci++) q[ci] = (sbyte)(int)MathF.Round(weight[(co * inChannels + ci) * kernel + k] * inv);
+                Pack(k, co, q, max / 127f);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A kernel-1 convolution (a linear layer over each row) from weights already in int8: <paramref name="weight"/>
+    /// as [out][in] with one <paramref name="scale"/> per output row (torchao's per-row <c>Int8Tensor</c>).
+    /// </summary>
+    public Int8Conv1d(ReadOnlySpan<sbyte> weight, ReadOnlySpan<float> scale, ReadOnlySpan<float> bias, int outChannels, int inChannels)
+        : this(bias, outChannels, inChannels, 1, 1, 0, 0)
+    {
+        if (weight.Length != outChannels * inChannels || scale.Length != outChannels) throw new ArgumentException("Weight or scale size does not match the layer.");
+        for (int co = 0; co < outChannels; co++) Pack(0, co, weight.Slice(co * inChannels, inChannels), scale[co]);
+    }
+
+    private Int8Conv1d(ReadOnlySpan<float> bias, int outChannels, int inChannels, int kernel, int dilation, int padLeft, int padRight)
     {
         if (outChannels % TileCols != 0 || inChannels % 32 != 0)
         {
@@ -175,34 +203,29 @@ internal sealed unsafe class Int8Conv1d
         {
             throw new ArgumentException($"Padding {padLeft} / {padRight} exceeds the {QuantizedRows.Margin}-row margin.");
         }
+        if (!bias.IsEmpty && bias.Length != outChannels) throw new ArgumentException("Bias size does not match the output channels.");
         (OutChannels, InChannels, Kernel, Dilation, PadLeft, PadRight) = (outChannels, inChannels, kernel, dilation, padLeft, padRight);
         _w = GC.AllocateUninitializedArray<sbyte>(kernel * inChannels * outChannels, pinned: true);
         _scale = GC.AllocateUninitializedArray<float>(kernel * outChannels, pinned: true);
         _corr = GC.AllocateUninitializedArray<int>(kernel * outChannels, pinned: true);
-        _bias = GC.AllocateUninitializedArray<float>(outChannels, pinned: true);
+        _bias = GC.AllocateArray<float>(outChannels, pinned: true);
         bias.CopyTo(_bias);
-        for (int k = 0; k < kernel; k++)
-        {
-            for (int co = 0; co < outChannels; co++)
-            {
-                float max = 0;
-                for (int ci = 0; ci < inChannels; ci++) max = MathF.Max(max, MathF.Abs(weight[(co * inChannels + ci) * kernel + k]));
-                float scale = max / 127f;
-                float inv = max == 0 ? 0 : 127f / max;
-                int sum = 0;
-                for (int ci = 0; ci < inChannels; ci++)
-                {
-                    int q = (int)MathF.Round(weight[(co * inChannels + ci) * kernel + k] * inv);
-                    _w[((k * (inChannels / 4) + ci / 4) * outChannels + co) * 4 + (ci & 3)] = (sbyte)q;
-                    sum += q;
-                }
-                _scale[k * outChannels + co] = scale;
-                _corr[k * outChannels + co] = -128 * sum;
-            }
-        }
     }
 
-    /// <summary>Whether this CPU runs the AVX-VNNI kernels; otherwise <see cref="Run"/> uses the plain ones.</summary>
+    /// <summary>Store output channel <paramref name="co"/> of tap <paramref name="k"/>: int8 values over the inputs and their scale.</summary>
+    private void Pack(int k, int co, ReadOnlySpan<sbyte> q, float scale)
+    {
+        int sum = 0;
+        for (int ci = 0; ci < InChannels; ci++)
+        {
+            _w[((k * (InChannels / 4) + ci / 4) * OutChannels + co) * 4 + (ci & 3)] = q[ci];
+            sum += q[ci];
+        }
+        _scale[k * OutChannels + co] = scale;
+        _corr[k * OutChannels + co] = -128 * sum;
+    }
+
+    /// <summary>Whether this CPU runs the AVX-VNNI kernels; otherwise Run uses the plain ones.</summary>
     public static bool Accelerated => AvxVnni.IsSupported;
 
     /// <summary>Bytes held by the packed weights.</summary>
@@ -216,37 +239,46 @@ internal sealed unsafe class Int8Conv1d
     /// </summary>
     public void Run(QuantizedRows x, float[] dst, long dstRow, bool accumulate, bool plain = false)
     {
+        int rows = OutputLength(x.Length);
+        if (rows > 0 && (dstRow + rows) * OutChannels > dst.LongLength) throw new ArgumentException("Output buffer too small.");
+        fixed (float* d0 = dst) Run(x, d0 + dstRow * OutChannels, accumulate, plain);
+    }
+
+    /// <summary>
+    /// <see cref="Run(QuantizedRows, float[], long, bool, bool)"/> into memory the caller holds still:
+    /// <see cref="OutputLength"/> rows of <see cref="OutChannels"/> floats at <paramref name="dst"/>.
+    /// </summary>
+    public void Run(QuantizedRows x, float* dst, bool accumulate, bool plain = false)
+    {
         if (x.Channels != InChannels) throw new ArgumentException($"Expected {InChannels} input channels, got {x.Channels}.");
         int rows = OutputLength(x.Length);
         if (rows <= 0) return;
-        if ((dstRow + rows) * OutChannels > dst.LongLength) throw new ArgumentException("Output buffer too small.");
         int colBlocks = OutChannels / TileCols;
         // A job is up to 96 frames of a group of output channels whose packed weights stay near 256 KB, so each
-        // core walks its frames' inputs once per group while the group's weights stay in its L2.
+        // core walks its frames' inputs once per group while the group's weights stay in its L2. Short inputs (a
+        // linear layer over a few hundred rows) are cut into smaller jobs, so that every core gets some.
         int groupBlocks = Math.Clamp(256 * 1024 / (Kernel * InChannels * TileCols), 1, colBlocks);
         int groups = (colBlocks + groupBlocks - 1) / groupBlocks;
-        const int jobRows = 16 * TileRows;
+        int jobRows = 16 * TileRows;
+        while (jobRows > TileRows && (long)((rows + jobRows - 1) / jobRows) * groups < 4L * Environment.ProcessorCount) jobRows -= TileRows;
         int rowJobs = (rows + jobRows - 1) / jobRows;
         bool vnni = !plain && Accelerated;
-        fixed (float* d0 = dst)
+        nint dp = (nint)dst;
+        Parallel.For(0, rowJobs * groups, job =>
         {
-            nint dp = (nint)(d0 + dstRow * OutChannels);
-            Parallel.For(0, rowJobs * groups, job =>
+            int r0 = job / groups * jobRows, r1 = Math.Min(rows, r0 + jobRows);
+            int c0 = job % groups * groupBlocks, c1 = Math.Min(colBlocks, c0 + groupBlocks);
+            for (int t = r0; t < r1; t += TileRows)
             {
-                int r0 = job / groups * jobRows, r1 = Math.Min(rows, r0 + jobRows);
-                int c0 = job % groups * groupBlocks, c1 = Math.Min(colBlocks, c0 + groupBlocks);
-                for (int t = r0; t < r1; t += TileRows)
+                int n = Math.Min(TileRows, r1 - t);
+                for (int cb = c0; cb < c1; cb++)
                 {
-                    int n = Math.Min(TileRows, r1 - t);
-                    for (int cb = c0; cb < c1; cb++)
-                    {
-                        if (vnni && n == TileRows) Tile6(x, (float*)dp, t, cb * TileCols, accumulate);
-                        else if (vnni) for (int i = 0; i < n; i++) Tile1(x, (float*)dp, t + i, cb * TileCols, accumulate);
-                        else for (int i = 0; i < n; i++) TilePlain(x, (float*)dp, t + i, cb * TileCols, accumulate);
-                    }
+                    if (vnni && n == TileRows) Tile6(x, (float*)dp, t, cb * TileCols, accumulate);
+                    else if (vnni) for (int i = 0; i < n; i++) Tile1(x, (float*)dp, t + i, cb * TileCols, accumulate);
+                    else for (int i = 0; i < n; i++) TilePlain(x, (float*)dp, t + i, cb * TileCols, accumulate);
                 }
-            });
-        }
+            }
+        });
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

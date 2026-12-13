@@ -46,8 +46,10 @@ public class EngineOptionTests
     [InlineData("fp32", "cpu", "fp32")]
     [InlineData("tf32", "cpu", "fp32")]
     [InlineData("bf16", "cpu", "fp32")]
+    [InlineData("int8", "cpu", "int8")]
+    [InlineData("int8", "cuda", "fp32")]
     [InlineData("fp16", "cpu", "fp16")] // unknown: left for ResolveDType to refuse with its message
-    public void ACudaOnlyPrecisionFallsBackToFp32OffCuda(string precision, string device, string expected)
+    public void APrecisionTheDeviceCannotRunFallsBackToFp32(string precision, string device, string expected)
     {
         var log = new List<string>();
         Assert.Equal(expected, IrodoriTts.Hosting.TtsBackend.FitPrecisionToDevice(precision, device, log.Add));

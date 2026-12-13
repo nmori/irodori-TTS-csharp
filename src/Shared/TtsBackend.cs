@@ -203,6 +203,8 @@ internal sealed class TtsBackend(
             CodecPrecision = plan.CodecPrecision,
             SharedCodec = sharedCodec,
         };
+        bool modelInt8 = plan.Precision.Trim().Equals("int8", StringComparison.OrdinalIgnoreCase);
+        if (modelInt8 && !IrodoriTts.Model.Linear.CpuInt8Supported) log("[backend] model int8 needs AVX-VNNI, which this CPU lacks; the model runs in fp32");
         if (IrodoriTts.V5.InferenceRuntimeV5.IsV5Checkpoint(plan.Checkpoint))
         {
             var v5 = IrodoriTts.V5.InferenceRuntimeV5.Load(runtimeOptions);
@@ -236,18 +238,27 @@ internal sealed class TtsBackend(
     }
 
     /// <summary>
-    /// tf32 / bf16 run only on CUDA. A launcher that asks for one as a speed preference (a host app's
-    /// "quality" setting) cannot know whether this PC ends up on CUDA: the CUDA build of LibTorch may not be
-    /// downloaded yet, or the user chose the CPU. Rather than refuse to start, such a request falls back to fp32
-    /// on the CPU, with a line in the log. An unknown name is left as is, so it still fails with its message.
+    /// tf32 / bf16 run only on CUDA, int8 only on the CPU. A launcher that asks for one as a speed preference (a
+    /// host app's "quality" setting) cannot know where this PC ends up: the CUDA build of LibTorch may not be
+    /// downloaded yet, or the user chose the CPU. Rather than refuse to start, such a request falls back to fp32,
+    /// with a line in the log. An unknown name is left as is, so it still fails with its message.
     /// </summary>
     internal static string FitPrecisionToDevice(string precision, string modelDevice, Action<string> log)
     {
         bool cudaOnly = precision.Trim().Equals("tf32", StringComparison.OrdinalIgnoreCase)
             || precision.Trim().Equals("bf16", StringComparison.OrdinalIgnoreCase);
-        if (!cudaOnly || modelDevice.StartsWith("cuda", StringComparison.OrdinalIgnoreCase)) return precision;
-        log($"[backend] precision {precision.Trim()} needs CUDA; using fp32 on {modelDevice}");
-        return "fp32";
+        bool cuda = modelDevice.StartsWith("cuda", StringComparison.OrdinalIgnoreCase);
+        if (cudaOnly && !cuda)
+        {
+            log($"[backend] precision {precision.Trim()} needs CUDA; using fp32 on {modelDevice}");
+            return "fp32";
+        }
+        if (cuda && precision.Trim().Equals("int8", StringComparison.OrdinalIgnoreCase))
+        {
+            log($"[backend] precision int8 runs on the CPU only; using fp32 on {modelDevice}");
+            return "fp32";
+        }
+        return precision;
     }
 
     /// <summary>Load an ONNX model folder (also used to switch to a freshly downloaded one).</summary>
@@ -262,6 +273,7 @@ internal sealed class TtsBackend(
             EncoderDevice = flag("onnx-encoders-on-cpu") ? OnnxDevice.Cpu : null,
             WebGpuPowerPreference = option("webgpu-power") ?? "high-performance",
             DecoderFp16 = flag("onnx-decoder-fp32") ? false : null,
+            DecoderInt8 = flag("onnx-decoder-fp32") ? false : null,
             DitInt8 = flag("onnx-dit-float") ? false : null,
         });
         string desc = $"onnx ({device}{(onnx.AdapterDescription is string ad ? ": " + ad : "")}, DiT {onnx.DitPrecision}, decoder {onnx.DecoderPrecision})";
