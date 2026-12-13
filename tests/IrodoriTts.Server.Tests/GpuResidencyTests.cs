@@ -151,6 +151,56 @@ public class GpuResidencyTests
     }
 
     [Fact]
+    public void MainLoadedBeforeTheBudget_IsReloadedInTheMemorySavingFormWhenItDoesNotFit()
+    {
+        var (_, main, _, events) = Setup(budgetMb: 4000);   // main as configured: 3000 + 1800 = 4800 > 4000
+        main.FitToBudget();
+        Assert.Equal(["unload main configured", "load main saving"], events);
+        Assert.True(main.IsLoaded && main.MemorySaving);
+
+        var (_, fits, _, none) = Setup(budgetMb: 8000);
+        fits.FitToBudget();
+        Assert.Empty(none);
+        Assert.False(fits.MemorySaving);
+    }
+
+    [Fact]
+    public async Task LoadEndpoint_PutsAModelTakenOffTheGpuBack()
+    {
+        var (_, main, v5, _) = Setup(budgetMb: 4000);
+        v5.EnsureLoaded();   // takes main off the GPU
+        Assert.False(main.IsLoaded);
+        await using var s = await TestServer.StartAsync(mainEngine: main, extraModels: new Dictionary<string, ISpeechEngine> { ["irodori-tts-v5"] = v5 });
+        var r = await s.Client.PostAsync("/v1/models/irodori-tts/load", null);
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        for (int i = 0; i < 100 && !main.IsLoaded; i++) await Task.Delay(20);
+        Assert.True(main.IsLoaded);
+        Assert.False(v5.IsLoaded);
+    }
+
+    [Fact]
+    public async Task VoicevoxInitialize_LoadsAModelTakenOffTheGpu()
+    {
+        var (_, main, v5, _) = Setup(budgetMb: 4000);
+        await using var s = await TestServer.StartAsync(
+            prepareVoices: dir => TestServer.WriteWav(Path.Combine(dir, "alice.wav")),
+            mainEngine: main, extraModels: new Dictionary<string, ISpeechEngine> { ["irodori-tts-v5"] = v5 },
+            voicevox: new Voicevox.VoicevoxOptions { EngineVersion = "1", LicenseDir = Path.Combine(AppContext.BaseDirectory, "no-such-dir") });
+        var styles = JsonNode.Parse(await s.Client.GetStringAsync("/speakers"))![0]!["styles"]!.AsArray();
+        int v5Style = (int)styles.First(x => (string?)x!["name"] == "v5")!["id"]!;
+        int mainStyle = (int)styles.First(x => (string?)x!["name"] == "v4")!["id"]!;
+
+        Assert.False(JsonNode.Parse(await s.Client.GetStringAsync($"/is_initialized_speaker?speaker={v5Style}"))!.GetValue<bool>());
+        Assert.Equal(HttpStatusCode.NoContent, (await s.Client.PostAsync($"/initialize_speaker?speaker={v5Style}", null)).StatusCode);
+        Assert.True(v5.IsLoaded);
+        Assert.True(JsonNode.Parse(await s.Client.GetStringAsync($"/is_initialized_speaker?speaker={v5Style}"))!.GetValue<bool>());
+        // Loading v5 took main off the GPU: the editor is told so, and initializing it brings it back.
+        Assert.False(JsonNode.Parse(await s.Client.GetStringAsync($"/is_initialized_speaker?speaker={mainStyle}"))!.GetValue<bool>());
+        Assert.Equal(HttpStatusCode.NoContent, (await s.Client.PostAsync($"/initialize_speaker?speaker={mainStyle}", null)).StatusCode);
+        Assert.True(main.IsLoaded);
+    }
+
+    [Fact]
     public async Task Health_ShowsWhereTheModelIs()
     {
         var (_, _, v5, _) = Setup(budgetMb: 4000);

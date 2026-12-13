@@ -194,11 +194,15 @@ public sealed class DacVaeCodec : IDisposable
     /// </summary>
     public DacVaeCodec Share()
     {
-        if (Interlocked.Increment(ref _references) <= 1)
+        // Only while an owner still holds it: a disposed codec stays disposed (the count is not raised from 0).
+        int seen = Volatile.Read(ref _references);
+        while (true)
         {
-            throw new ObjectDisposedException(nameof(DacVaeCodec));
+            if (seen <= 0) throw new ObjectDisposedException(nameof(DacVaeCodec));
+            int before = Interlocked.CompareExchange(ref _references, seen + 1, seen);
+            if (before == seen) return this;
+            seen = before;
         }
-        return this;
     }
 
     /// <summary>Bytes held by the codec's parameters and buffers (its share of the device memory).</summary>

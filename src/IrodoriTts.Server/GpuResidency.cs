@@ -72,6 +72,24 @@ public sealed class GpuResidency(long? budgetBytes, long workspaceBytes, Action<
         }
     }
 
+    /// <summary>
+    /// For a model that was loaded as configured before it came under this residency (the server's main model): when
+    /// it does not fit the budget so, take it off and load it again as <see cref="Place"/> decides (memory-saving).
+    /// </summary>
+    internal void Fit(ResidentModel model)
+    {
+        lock (_gate)
+        {
+            if (BudgetBytes is not long budget || model.Engine is null || model.MemorySaving) return;
+            long need = SharedBytes + WorkspaceBytes + model.Bytes(false)
+                + _models.Where(m => m != model && m.Engine is not null).Sum(m => m.Bytes(m.MemorySaving));
+            if (need <= budget) return;
+            log($"[gpu] {model.Name}: as configured it does not fit ({Describe(need, budget)}); loading it again");
+            model.Unload();
+            Place(model);
+        }
+    }
+
     private void Place(ResidentModel model)
     {
         if (model.Engine is not null) return;
@@ -170,6 +188,12 @@ public sealed class ResidentModel : ISpeechEngine, IDisposable
 
     /// <summary>Load the model now (if it is not loaded), making room for it as <see cref="GpuResidency"/> decides.</summary>
     public void EnsureLoaded() => _owner.Run(this, _ => 0);
+
+    /// <summary>
+    /// When the model was handed over already loaded as configured and does not fit the budget so, load it again
+    /// as <see cref="GpuResidency"/> decides (in its memory-saving form).
+    /// </summary>
+    public void FitToBudget() => _owner.Fit(this);
 
     internal void Load(bool memorySaving)
     {

@@ -173,10 +173,14 @@ ISpeechEngine SetUp(TtsBackend loaded)
                 $"workspace {workspace / 1048576} MB");
         }
         (residency, sharedCodec) = (gpu, codec);
-        return new ResidentModel(gpu, options.ModelName,
+        var main = new ResidentModel(gpu, options.ModelName,
             saving => new BackendEngine(TtsBackend.LoadTorch(saving ? mainPlan with { Precision = "bf16" } : mainPlan, Console.WriteLine, sharedCodec: codec)),
             saving => mainPlan.EstimateModelBytes(saving ? "bf16" : null),
             loaded: switchable.Current);
+        // Loaded as configured before the budget was known: on a GPU too small for it so, use the memory-saving form
+        // rather than spill into shared system memory (many times slower).
+        main.FitToBudget();
+        return main;
     }
     return switchable;
 }

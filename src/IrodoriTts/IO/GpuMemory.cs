@@ -13,26 +13,55 @@ public static class GpuMemory
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int MemGetInfo(out nuint free, out nuint total);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int GetDevice(out int device);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int SetDevice(int device);
+
     private static readonly string[] RuntimeNames = OperatingSystem.IsWindows()
         ? ["cudart64_12", "cudart64_13", "cudart64_110"]
         : ["libcudart.so.12", "libcudart.so.13", "libcudart.so"];
 
     /// <summary>
-    /// Free and total bytes of the current CUDA device, or null (no CUDA, or the CUDA runtime library is not found).
-    /// The CUDA context is created first (a tiny allocation), so its own memory counts as used.
+    /// Free and total bytes of the CUDA device <paramref name="device"/> (the first one when null or not CUDA), or null
+    /// (no CUDA, or the CUDA runtime library is not found). The device's CUDA context is created first (a tiny
+    /// allocation), so its own memory counts as used.
     /// </summary>
-    public static (long Free, long Total)? Query()
+    public static (long Free, long Total)? Query(Device? device = null)
     {
         try
         {
             if (!torch.cuda.is_available()) return null;
-            using (torch.zeros(1, device: torch.CUDA)) { }
+            int index = device is { type: DeviceType.CUDA, index: > 0 } d ? d.index : 0;
+            using (torch.zeros(1, device: torch.device(DeviceType.CUDA, index))) { }
             foreach (var name in RuntimeNames)
             {
                 if (!NativeLibrary.TryLoad(name, out var lib)) continue;
                 if (!NativeLibrary.TryGetExport(lib, "cudaMemGetInfo", out var fn)) continue;
                 var memGetInfo = Marshal.GetDelegateForFunctionPointer<MemGetInfo>(fn);
-                if (memGetInfo(out var free, out var total) == 0) return ((long)free, (long)total);
+                // cudaMemGetInfo answers for the thread's current device: make it the one asked for, then put it back.
+                int previous = 0;
+                bool switched = false;
+                if (NativeLibrary.TryGetExport(lib, "cudaGetDevice", out var get) && NativeLibrary.TryGetExport(lib, "cudaSetDevice", out var set))
+                {
+                    var getDevice = Marshal.GetDelegateForFunctionPointer<GetDevice>(get);
+                    var setDevice = Marshal.GetDelegateForFunctionPointer<SetDevice>(set);
+                    if (getDevice(out previous) == 0 && previous != index) switched = setDevice(index) == 0;
+                    try
+                    {
+                        if (previous != index && !switched) continue;  // cannot measure that device with this runtime
+                        if (memGetInfo(out var free, out var total) == 0) return ((long)free, (long)total);
+                    }
+                    finally
+                    {
+                        if (switched) setDevice(previous);
+                    }
+                }
+                else if (index == 0 && memGetInfo(out var free, out var total) == 0)
+                {
+                    return ((long)free, (long)total);
+                }
             }
         }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or ExternalException or InvalidOperationException)

@@ -27,6 +27,14 @@ public class TextProcessingTests
         }
     }
 
+    [Fact]
+    public void Normalize_DropsThePrivateUseSymbolAsPythonDoes()
+    {
+        // U+E63E is in Irodori-TTS's symbol list (v4 and v5), next to ▼ and ①.
+        Assert.Equal("あいう", TextNormalizer.Normalize("あい▼う").Trim());
+        Assert.Equal("あいう", IrodoriTts.V5.TextNormalizerV5.Normalize("あい▼う", preserveTags: false).Trim());
+    }
+
     [Theory]
     [MemberData(nameof(Cases))]
     public void NormalizeMatchesPython(Case c)

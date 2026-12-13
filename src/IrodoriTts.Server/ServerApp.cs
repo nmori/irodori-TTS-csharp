@@ -266,6 +266,48 @@ public static class ServerApp
     /// <summary>Longest accepted <c>input</c> (Irodori-TTS-Server: <c>max_length=4096</c>).</summary>
     public const int MaxInputChars = 4096;
 
+    /// <summary>Whether <paramref name="origin"/> is the origin of the server itself as the request addressed it.</summary>
+    internal static bool IsSameOrigin(HttpRequest request, string origin) =>
+        string.Equals(origin, $"{request.Scheme}://{request.Host.Value}", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The model under <see cref="GpuResidency"/> behind <paramref name="engine"/> (a loaded on-demand model, the main
+    /// model once it has loaded, or the engine itself), or null when there is none (yet).
+    /// </summary>
+    internal static ResidentModel? ResidentOf(ISpeechEngine engine) => engine switch
+    {
+        LazyEngine lazy => lazy.Loaded as ResidentModel,
+        PendingEngine { IsReady: true } pending => pending.Loading.Result as ResidentModel,
+        _ => engine as ResidentModel,
+    };
+
+    /// <summary>
+    /// Whether <paramref name="engine"/> can synthesize without loading first: loaded, and when under
+    /// <see cref="GpuResidency"/> on the GPU now.
+    /// </summary>
+    internal static bool IsReady(ISpeechEngine engine) => engine switch
+    {
+        LazyEngine lazy => lazy.Loaded is { } loaded && IsReady(loaded),
+        PendingEngine pending => pending.IsReady && IsReady(pending.Loading.Result),
+        ResidentModel resident => resident.IsLoaded,
+        _ => true,
+    };
+
+    /// <summary>
+    /// Load <paramref name="engine"/> ready for a synthesis: an on-demand model (downloaded first on its first use), the
+    /// main model still loading, or a model taken off the GPU to make room for another.
+    /// </summary>
+    internal static async Task LoadAsync(ISpeechEngine engine)
+    {
+        var loaded = engine switch
+        {
+            LazyEngine lazy => await lazy.StartLoading(),
+            PendingEngine pending => await pending.Loading,
+            _ => engine,
+        };
+        if (loaded is ResidentModel { IsLoaded: false } resident) await Task.Run(resident.EnsureLoaded);
+    }
+
     public static WebApplication Build(ServerOptions o, ISpeechEngine engine)
     {
         var voices = new VoiceStore(o.VoicesDir, o.AllowNoRef);
@@ -294,10 +336,33 @@ public static class ServerApp
             }
         });
 
-        // Bearer auth for /v1/* when an API key is configured.
+        // A web page on another site may not use this server through the visitor's browser. Browsers send Origin with
+        // every cross-origin request, also with the "simple" ones they send without asking first (a form, or a fetch
+        // with text/plain), which would still run a synthesis or a model download even though the page cannot read
+        // the answer. Allowed: the server's own pages (the studio), and with --voicevox the editor and pages on this PC.
+        // Programs other than browsers send no Origin and are not affected.
         app.Use(async (ctx, next) =>
         {
-            if (o.ApiKey is not null && ctx.Request.Path.StartsWithSegments("/v1"))
+            string origin = ctx.Request.Headers.Origin.ToString();
+            if (origin.Length > 0 && !IsSameOrigin(ctx.Request, origin) && !(o.Voicevox is not null && Voicevox.VoicevoxApi.IsAllowedOrigin(origin)))
+            {
+                await Error(403, $"Requests from origin '{origin}' are not allowed.", "permission_error").ExecuteAsync(ctx);
+                return;
+            }
+            await next(ctx);
+        });
+
+        // Before the API key check: a browser asks first (CORS preflight) without the key.
+        if (o.Voicevox is not null) Voicevox.VoicevoxApi.UseCors(app);
+
+        // Bearer auth when an API key is configured: /v1/*, and with --voicevox the VOICEVOX ENGINE API too (everything
+        // but the studio page and /health).
+        app.Use(async (ctx, next) =>
+        {
+            var path = ctx.Request.Path;
+            bool needsKey = path.StartsWithSegments("/v1")
+                || (o.Voicevox is not null && path != "/" && !path.StartsWithSegments("/health"));
+            if (o.ApiKey is not null && needsKey)
             {
                 var auth = ctx.Request.Headers.Authorization.ToString();
                 if (auth != $"Bearer {o.ApiKey}")
@@ -308,8 +373,6 @@ public static class ServerApp
             }
             await next(ctx);
         });
-
-        if (o.Voicevox is not null) Voicevox.VoicevoxApi.UseCors(app);
 
         // Character studio: generate no-reference voices, listen, and save the ones to keep as voices.
         app.MapGet("/", () => Results.Content(StudioHtml.Value, "text/html; charset=utf-8"));
@@ -328,13 +391,7 @@ public static class ServerApp
             };
             // Under GpuResidency: whether the model is on the GPU now (else its next request loads it again) and in
             // its memory-saving form (bf16).
-            var inner = e switch
-            {
-                LazyEngine lazy => lazy.Loaded,
-                PendingEngine { IsReady: true } pending => pending.Loading.Result,
-                _ => e,
-            };
-            if (inner is ResidentModel resident)
+            if (ResidentOf(e) is { } resident)
             {
                 json["on_gpu"] = resident.IsLoaded;
                 json["memory_saving"] = resident.MemorySaving;
@@ -342,13 +399,18 @@ public static class ServerApp
             return json;
         }
 
-        // Load an on-demand model ahead of its first request (this server's own; the download can take minutes).
-        // Answers at once with the model's status; /health tells when it is loaded.
+        // Load a model ahead of its next request (this server's own): an on-demand model before its first one (the
+        // download can take minutes), or one taken off the GPU to make room for another. Answers at once with the
+        // model's status; /health tells when it is loaded.
         app.MapPost("/v1/models/{id}/load", (string id) =>
         {
             ISpeechEngine? e = id == o.ModelName ? engine : o.ExtraModels.GetValueOrDefault(id);
             if (e is null) return Error(404, $"Model '{id}' not found.", param: "model");
-            if (e is LazyEngine lazy) _ = lazy.StartLoading();
+            if (!IsReady(e))
+            {
+                _ = LoadAsync(e).ContinueWith(t => o.Log($"[server] loading model '{id}' failed: {t.Exception!.GetBaseException().Message}"),
+                    CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            }
             return Results.Json(ModelJson(id, e));
         });
 

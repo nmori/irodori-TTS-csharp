@@ -335,6 +335,28 @@ public class ServerApiTests
     }
 
     [Fact]
+    public async Task Speech_FromAnotherSite_IsRefused()
+    {
+        // Browsers send a text/plain POST across sites without asking first; the server must not act on it.
+        await using var s = await TestServer.StartAsync(prepareVoices: Voices);
+        var req = new HttpRequestMessage(HttpMethod.Post, "/v1/audio/speech")
+        {
+            Content = new StringContent(Speech().ToJsonString(), System.Text.Encoding.UTF8, "text/plain"),
+        };
+        req.Headers.Add("Origin", "https://example.com");
+        Assert.Equal(HttpStatusCode.Forbidden, (await s.Client.SendAsync(req)).StatusCode);
+        Assert.Empty(s.Engine.Requests);
+
+        // The studio page is served by the server itself (same origin).
+        var own = new HttpRequestMessage(HttpMethod.Post, "/v1/audio/speech")
+        {
+            Content = new StringContent(Speech().ToJsonString(), System.Text.Encoding.UTF8, "application/json"),
+        };
+        own.Headers.Add("Origin", s.Client.BaseAddress!.GetLeftPart(UriPartial.Authority));
+        Assert.Equal(HttpStatusCode.OK, (await s.Client.SendAsync(own)).StatusCode);
+    }
+
+    [Fact]
     public async Task VoiceUpload_GetAndDelete()
     {
         await using var s = await TestServer.StartAsync();
