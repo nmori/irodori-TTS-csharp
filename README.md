@@ -552,29 +552,32 @@ dotnet publish src/IrodoriTts.Server -c Release -r win-x64 --self-contained true
 ### サーバーによるモデルの自動取得
 
 `--onnx-dir` を渡さなくても、**NVIDIA 以外の単体 GPU**（AMD Radeon、Intel Arc など）の PC では、
-`irodori-tts-server` が ONNX モデル（MeanFlow 版、約 3 GB）を自動で取得して切り替えます。
+`irodori-tts-server` が ONNX モデル（MeanFlow 版、約 3.8 GB）を Hugging Face の
+[mikasa0231/Irodori-TTS-v4.1-Small-MF-ONNX](https://huggingface.co/mikasa0231/Irodori-TTS-v4.1-Small-MF-ONNX) から自動で取得して切り替えます。
 
 1. 起動直後は、すぐ使える TorchSharp CPU + MeanFlow 版で受け付けます
-2. 裏で `https://github.com/nmori/irodori-TTS-csharp/releases/download/onnx-models/irodori-onnx.json` を読み、分割 ZIP を `%LOCALAPPDATA%\IrodoriTts\onnx`
-   （`IRODORI_TTS_CACHE` があればその下の `onnx`）に取得します。分割ファイルごとと ZIP 全体の SHA-256 を確かめ、
-   途中で切れたら続きから取り直します。取得中の空き容量は約 7 GB 必要です
-3. 展開して完了の印を書いたら、ONNX モデルを読み込んでウォームアップし、合成の合間に切り替えます
+2. 裏でリポジトリの `main` をコミットに解決し、そのコミットのファイルを `%LOCALAPPDATA%\IrodoriTts\onnx`
+   （`IRODORI_TTS_CACHE` があればその下の `onnx`）に取得します。ファイルごとに Hub の示すハッシュ（大きいファイルは SHA-256、
+   ほかは git の blob ID）を確かめ、途中で切れたら続きから取り直します
+3. そろったら完了の印を書き、ONNX モデルを読み込んでウォームアップし、合成の合間に切り替えます
    （合成中のリクエストは終わるのを待ちます）。以前のエンジンは解放します
-4. 次回からは最初から ONNX モデルで起動します。一覧に新しい版が載ると、同じ流れで取得して切り替え、古い版を消します
+4. 次回からは最初から ONNX モデルで起動します。リポジトリが更新されると、**変わったファイルだけ**を取得し
+   （同じファイルは手元の版から複写）、切り替えて古い版を消します。以前の GitHub Releases の分割 ZIP で取得したものがあれば、
+   同じファイルはそこから複写し、最後に消します
 
-進み具合は `/health` の `onnx_model`（`state`: pending / checking / downloading / verifying / extracting / loading / ready / failed、
+進み具合は `/health` の `onnx_model`（`state`: pending / checking / downloading / verifying / loading / ready / failed、
 `downloaded_bytes` / `total_bytes`）で分かります。失敗しても今のエンジンのまま動き続けます。
 
 | オプション | 内容 |
 | --- | --- |
 | `--no-onnx-download` | 取得・更新しない（取得済みのものは使う） |
 | `--onnx-auto` | NVIDIA や単体 GPU のない PC でも使う（単体 GPU がなければ CPU で動かす） |
-| `--onnx-manifest-url <URL>` | 一覧の場所（`IRODORI_ONNX_MANIFEST_URL`） |
-| `--onnx-model <ID>` / `--onnx-store <DIR>` | 一覧の中のモデル ID（既定 `irodori-v4.1-small-mf`）/ 保存先 |
+| `--onnx-repo <REPO>` / `--onnx-revision <REV>` | 取得元の Hugging Face のリポジトリ（`IRODORI_ONNX_REPO`）/ ブランチ・タグ・コミット（`IRODORI_ONNX_REVISION`、既定 `main`） |
+| `--onnx-store <DIR>` | 保存先 |
 
 `--onnx-dir`・`--checkpoint`・`--hf-checkpoint`・`--model-device` を指定したときは、指定のとおりに動き、取得もしません。
-配布物（分割 ZIP と一覧）は [tools/onnx_export/package_onnx.py](tools/onnx_export/README.md) で作ります。
-ZIP の `LICENSES/` に、元のモデルのライセンス（MIT: Aratako, SB Intuitions / Apache-2.0: Meta の DACVAE）と倫理上の注意を入れています。
+配布するリポジトリは [tools/onnx_export/publish_onnx_hf.py](tools/onnx_export/README.md) で作ります。モデルカードと `LICENSES/` に、
+元のモデルのライセンス（MIT: Aratako, SB Intuitions / Apache-2.0: Meta の DACVAE）と倫理上の制限を入れています。
 
 ```powershell
 irodori-tts --onnx-dir D:\models\irodori-v4.1-small-mf-onnx --text "こんにちは。" --ref-wav reference.wav --output-wav out.wav

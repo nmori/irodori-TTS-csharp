@@ -373,7 +373,8 @@ static bool OnGpu(TtsBackend b) =>
     b.Description.Contains("cuda", StringComparison.OrdinalIgnoreCase) || b.Description.Contains("webgpu", StringComparison.OrdinalIgnoreCase);
 
 static OnnxModelStatus Ready(string dir, string? error = null) =>
-    new("ready", Path.GetFileName(Path.GetDirectoryName(dir)), Directory: dir, Error: error);
+    new("ready", Path.GetFileName(Path.GetDirectoryName(dir)) is { Length: > 12 } commit ? commit[..12] : Path.GetFileName(Path.GetDirectoryName(dir)),
+        Directory: dir, Error: error);
 
 // Install the manifest's current version (returns at once when it is already there) and, when that is not the
 // model in use, load it, warm it up and swap it in; the previous engine is disposed. Any failure keeps the
@@ -382,7 +383,7 @@ async Task UpdateOnnxAsync(OnnxAutoPlan plan, Task warmup, bool warm, Cancellati
 {
     try
     {
-        string dir = await OnnxModelStore.InstallAsync(plan.Root, plan.ModelId, plan.ManifestUrl,
+        string dir = await OnnxModelStore.InstallAsync(plan.Root, plan.Repo, plan.Revision,
             s => onnxStatus.Value = s, Console.WriteLine, cancellationToken);
         var current = ((BackendEngine)engine!.Current).Backend;
         if (current.OnnxDirectory is string inUse && string.Equals(inUse, Path.GetFullPath(dir), StringComparison.OrdinalIgnoreCase))
@@ -529,12 +530,13 @@ internal static class Args
 
         Downloadable ONNX model (auto backend on a discrete non-NVIDIA GPU such as AMD Radeon / Intel Arc, when no
         --onnx-dir / --checkpoint / --hf-checkpoint / --model-device is given): served at once with TorchSharp CPU,
-        while the ONNX model (~3 GB) is downloaded, verified and unpacked; then synthesis switches to it.
-        Later starts use it directly and pick up a newer version listed in the manifest. Progress: /health "onnx_model".
+        while the ONNX model (~4 GB, from Hugging Face) is downloaded and verified; then synthesis switches to it.
+        Later starts use it directly and pick up a newer commit of the repository. Progress: /health "onnx_model".
           --no-onnx-download         Do not download or update it (an installed one is still used)
           --onnx-auto                Use it on any PC (also NVIDIA / no discrete GPU; the CPU runs it without a discrete GPU)
-          --onnx-manifest-url <URL>  IRODORI_ONNX_MANIFEST_URL, default https://github.com/nmori/irodori-TTS-csharp/releases/download/onnx-models/irodori-onnx.json
-          --onnx-model <ID>          Model id in the manifest, default irodori-v4.1-small-mf
+          --onnx-repo <REPO>         Hugging Face repository of the model (IRODORI_ONNX_REPO),
+                                     default mikasa0231/Irodori-TTS-v4.1-Small-MF-ONNX; only the files that changed are fetched
+          --onnx-revision <REV>      Branch, tag or commit (IRODORI_ONNX_REVISION), default main
           --onnx-store <DIR>         Where it is kept, default %IRODORI_TTS_CACHE%\onnx or %LOCALAPPDATA%\IrodoriTts\onnx
         """;
 

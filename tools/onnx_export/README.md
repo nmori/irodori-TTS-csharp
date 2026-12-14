@@ -59,33 +59,19 @@ ONNX Runtime 1.30 + WebGPU EP 0.4.0 では、次の状況でエラーメッセ�
   書き出し時に元の転置畳み込みとの差を `[check]` で表示します
 - デコーダーの Snake 活性化の `sin(...)**2` は `s * s` で書き出す（WGSL の `pow` は負の底で未定義）
 
-## 配布用のパッケージ（package_onnx.py）
+## 配布（publish_onnx_hf.py）
 
-書き出したフォルダを、サーバーが取得する形（分割 ZIP + 一覧の JSON）にまとめます。
+書き出したフォルダを、サーバーが取得する Hugging Face のモデルリポジトリとして公開します（`hf auth login` でログインしておくか、
+`HF_TOKEN` を設定）。
 
 ```bash
-python package_onnx.py --model-dir D:\models\irodori-v4.1-small-mf-onnx --out D:\models\upload \
-    --id irodori-v4.1-small-mf --version 20261012 --base-url https://github.com/nmori/irodori-TTS-csharp/releases/download/onnx-models/
+python publish_onnx_hf.py --model-dir D:\models\irodori-v4.1-small-mf-onnx --repo mikasa0231/Irodori-TTS-v4.1-Small-MF-ONNX
+python publish_onnx_hf.py ... --dry-run   # README.md と LICENSES/ を書くだけ
 ```
 
-- `--out` に `<フォルダ名>-<版>.zip.001`〜（既定 200 MiB ずつ）と `irodori-onnx.json` を作ります。すべて `--base-url` の場所へ置きます
-- サーバーの既定の取得先は、このリポジトリの GitHub Releases のタグ `onnx-models` です（アプリのリリースとは別のタグ。
-  1 ファイル 2 GiB 未満の制限は分割で収まります）。置き方:
-
-  ```bash
-  gh release create onnx-models --title "ONNX models" --notes "irodori-tts-server が取得する ONNX モデル" --latest=false  # 初回だけ
-  gh release upload onnx-models D:/models/upload/*.zip.0*                  # 新しい版の分割ファイル
-  gh release upload onnx-models D:/models/upload/irodori-onnx.json --clobber  # 一覧は同じ名前で上書き
-  ```
-
-- ZIP の中は `<フォルダ名>/` にモデル一式、`<フォルダ名>/LICENSES/` に README.txt（元のモデル・ライセンス・倫理上の注意）と
-  `licenses/` のライセンス本文（MIT: Aratako, SB Intuitions / Apache-2.0: Meta の DACVAE）
-- ZIP の分割はバイト単位なので、つなげれば普通の ZIP です（`copy /b a.zip.001 + a.zip.002 ... a.zip`、または 7-Zip で `.001` を開く）
-- 同じフォルダからは同じバイト列になります（項目の順番と日時を固定）。分割ファイルをつないだときのハッシュと CRC は作成時に確かめます
-- `irodori-onnx.json` が `--out` にあれば、同じ `--id` で同じ `min_server_version` の項目だけを置き換えます。一覧は毎回同じ URL に上書きしてください
-  （版を変えた分割ファイルは別名になるので、古い版を使っている途中の取得を壊しません）
-- `--min-server-version`（既定 `0.2.0`）: その版より古いサーバーは、この項目を取得しません。
-  0.2.0 からの書き出し（`dit_context` + `dit_step_kv`）は 0.1.0 のサーバーでは読めないため 0.2.0 です
-- 一覧に同じ `--id` で `min_server_version` の古い項目があれば残し（`--drop-older` で消す）、古い順に並べます。
-  0.2.0 以降のサーバーは自分が読める最新の版を選び、0.1.0 のサーバーは同じ ID の先頭の項目を使うので、
-  新旧どちらのサーバーにも読める版が届きます。残した項目の分割ファイルは消さないでください
+- フォルダに `README.md`（モデルカード: 中身、元のモデル、ライセンス、倫理上の制限）と `LICENSES/`（`licenses/` のライセンス本文と
+  一覧）を書き、フォルダ全体を 1 つのコミットとしてアップロードします。フォルダにないファイルは同じコミットでリポジトリから消します
+- サーバー（`OnnxModelStore`）は `main` をコミットに解決して、そのコミットのファイルを取得します。ファイルごとに Hub の示す
+  ハッシュを確かめ、手元の版と同じファイルは複写するので、更新では変わったファイルだけが届きます
+- ライセンス: MIT（Aratako: Irodori-TTS と Semantic-DACVAE、SB Intuitions: modernbert-ja-310m）と Apache-2.0（Meta: DACVAE）。
+  再配布の条件（ライセンス本文と著作権表示を添える、Apache-2.0 の部分は変更点を示す）は、`LICENSES/` とモデルカードで満たします

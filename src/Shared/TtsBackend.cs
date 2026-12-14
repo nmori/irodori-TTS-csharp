@@ -88,8 +88,8 @@ internal sealed class TtsBackend(
             if (flag("onnx-auto") || (discrete && !cuda && !LibTorchRuntime.HasNvidiaDriver))
             {
                 var device = discrete ? OnnxDevice.WebGpu : OnnxDevice.Cpu;
-                string id = option("onnx-model") ?? OnnxModelStore.DefaultModelId;
-                if (OnnxModelStore.FindInstalled(store, id) is string installed)
+                string repo = option("onnx-repo") ?? Environment.GetEnvironmentVariable("IRODORI_ONNX_REPO") ?? OnnxModelStore.DefaultRepo;
+                if (OnnxModelStore.FindInstalled(store, repo) is string installed)
                 {
                     onnxDir = installed;
                     backend = "onnx";
@@ -98,8 +98,8 @@ internal sealed class TtsBackend(
                 }
                 if (!flag("no-onnx-download"))
                 {
-                    onnxAuto = new OnnxAutoPlan(store, id,
-                        option("onnx-manifest-url") ?? Environment.GetEnvironmentVariable("IRODORI_ONNX_MANIFEST_URL") ?? OnnxModelStore.DefaultManifestUrl,
+                    onnxAuto = new OnnxAutoPlan(store, repo,
+                        option("onnx-revision") ?? Environment.GetEnvironmentVariable("IRODORI_ONNX_REVISION") ?? OnnxModelStore.DefaultRevision,
                         device);
                 }
             }
@@ -336,4 +336,4 @@ internal sealed record TorchLoadPlan(string Checkpoint, string CodecWeights, str
         GpuMemory.EstimateWeightBytes(Checkpoint, InferenceRuntime.ResolveDType(precision ?? Precision, TorchSharp.torch.device(ModelDevice)));
 }
 
-internal sealed record OnnxAutoPlan(string Root, string ModelId, string ManifestUrl, OnnxDevice Device);
+internal sealed record OnnxAutoPlan(string Root, string Repo, string Revision, OnnxDevice Device);
