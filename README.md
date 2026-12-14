@@ -207,7 +207,7 @@ GPU（CUDA）では、速さと「fp32 の音声からどれだけ離れるか�
 
 | 指定 | 重み | 行列積 | 使いどころ |
 | --- | --- | --- | --- |
-| `fp32`（既定） | fp32 | fp32 | Python 版と同じ音声が必要なとき |
+| `fp32`（CUDA での既定） | fp32 | fp32 | Python 版と同じ音声が必要なとき |
 | `tf32` | fp32 | TF32（cuBLAS） | 音声をほとんど変えずに速くしたいとき |
 | `bf16` | bf16 | bf16 | VRAM が少ないとき、さらに速くしたいとき |
 
@@ -281,7 +281,12 @@ VRAM が 6〜8 GB の GPU では `--model-precision bf16` を推奨します。
 
 ### CPU での int8（`--codec-precision int8`、`--model-precision int8` と ONNX の int8）
 
-CPU で時間の大半を占めるコーデックのデコードと DiT を、8 ビットの整数の積で計算できます。音声は fp32 と少し変わります。
+CPU で時間の大半を占めるコーデックのデコードと DiT を、8 ビットの整数の積で計算します。**CPU では既定で int8 です**
+（`irodori-tts` と `irodori-tts-server`。AVX2 のない CPU では fp32）。音声は fp32 と少し変わり、同じ文の少し違うテイクになります。
+Python 版と同じ音声が必要なときは `--model-precision fp32 --codec-precision fp32` を指定してください。ライブラリの
+`RuntimeOptions` の既定は fp32 のままなので、int8 にするには `ModelPrecision` と `CodecPrecision` に `"int8"` を指定します。
+v4.1-Small-MF（CPU の既定のモデル）では、8 文の合成が 49.9〜52.2 秒から 16.8〜16.9 秒になり（RTFx 1.0 → 3.0）、fp32 との
+log-mel の差は 1.19 dB、ピークのメモリーは同じでした（2026-12-15）。
 i7-13700H（14 スレッド、AVX-VNNI）で、8 文（51〜53 秒分の音声、参照音声あり）を合成した実測です（2026-12-14。v5-Small-MF の
 int8 の列は下に書いた調整のあとの 2026-12-15 の値です）。
 

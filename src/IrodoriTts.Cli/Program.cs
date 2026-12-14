@@ -54,13 +54,14 @@ internal static class Cli
 
         Runtime (torch backend):
           --model-device <DEV>         cpu | cuda | cuda:N (default: cuda if available, else cpu)
-          --model-precision <P>        fp32 | tf32 | bf16 | int8 | auto (default fp32; auto = bf16 on CUDA)
+          --model-precision <P>        fp32 | tf32 | bf16 | int8 | auto (default: int8 on the CPU, fp32 on CUDA;
+                                       auto = bf16 on CUDA, int8 on the CPU)
                                tf32: fp32 weights, TF32 matmuls on CUDA (RF ~25% faster, audio almost the same)
                                bf16: faster still, but may render the sentence differently
                                int8: the CPU only, the DiT's linear layers multiply in int8
                                      (AVX2 or AVX-VNNI; fp32 on a CPU without them)
           --codec-device <DEV>         Default: same as --model-device
-          --codec-precision <P>        fp32 | bf16 | int8 (default fp32). int8: the CPU only, decodes with int8
+          --codec-precision <P>        fp32 | bf16 | int8 (default: int8 on the CPU, fp32 on CUDA). int8: decodes with int8
                                        convolutions (AVX2 or AVX-VNNI; fp32 on a CPU without them)
 
         Sampling:

@@ -516,7 +516,7 @@ internal static class Args
           --backend auto|torch|onnx  --onnx-dir <DIR>  --onnx-device webgpu|cpu  --onnx-encoders-on-cpu  --onnx-decoder-fp32  --onnx-dit-float
           --webgpu-power high-performance|low-power
           --checkpoint <PATH> | --hf-checkpoint <REPO>   --codec-weights <PATH> | --codec-repo <REPO>
-          --model-device cpu|cuda  --model-precision fp32|tf32|bf16|int8|auto (auto = fp32)  --codec-device <D>  --codec-precision <P>
+          --model-device cpu|cuda  --model-precision fp32|tf32|bf16|int8|auto (auto = the default: int8 on the CPU, fp32 on CUDA)  --codec-device <D>  --codec-precision <P>
                                      tf32: TF32 matmuls on CUDA (RF ~25% faster, audio almost the same);
                                      bf16: faster still, but may render the sentence differently
                                      (tf32 / bf16 fall back to fp32 on the CPU);

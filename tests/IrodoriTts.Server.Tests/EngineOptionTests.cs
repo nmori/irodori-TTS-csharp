@@ -41,6 +41,14 @@ public class EngineOptionTests
     }
 
     [Theory]
+    [InlineData("cpu", true, "int8")]
+    [InlineData("cpu", false, "fp32")]
+    [InlineData("cuda", true, "fp32")]
+    [InlineData("cuda:1", true, "fp32")]
+    public void TheDefaultPrecisionIsInt8OnTheCpu(string device, bool cpuInt8Supported, string expected) =>
+        Assert.Equal(expected, IrodoriTts.Hosting.TtsBackend.DefaultPrecision(device, cpuInt8Supported));
+
+    [Theory]
     [InlineData("tf32", "cuda", "tf32")]
     [InlineData("bf16", "cuda:0", "bf16")]
     [InlineData("fp32", "cpu", "fp32")]

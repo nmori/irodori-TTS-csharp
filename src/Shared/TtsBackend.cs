@@ -163,13 +163,13 @@ internal sealed class TtsBackend(
             hfCheckpoint = "Aratako/Irodori-TTS-v4.1-Small-MF";
             log("[backend] no GPU: using the MeanFlow checkpoint (4 steps). Pass --hf-checkpoint to override.");
         }
-        string precision = option("model-precision") ?? "fp32";
+        string precision = option("model-precision") ?? DefaultPrecision(modelDevice);
         if (precision.Equals("auto", StringComparison.OrdinalIgnoreCase))
         {
-            precision = modelDevice.StartsWith("cuda", StringComparison.OrdinalIgnoreCase) ? "bf16" : "fp32";
+            precision = modelDevice.StartsWith("cuda", StringComparison.OrdinalIgnoreCase) ? "bf16" : DefaultPrecision(modelDevice);
         }
         precision = FitPrecisionToDevice(precision, modelDevice, log);
-        string codecPrecision = option("codec-precision") ?? "fp32";
+        string codecPrecision = option("codec-precision") ?? DefaultPrecision(codecDevice);
         // A precision the device cannot run fails now, not after the model download.
         InferenceRuntime.ResolveDType(precision, TorchSharp.torch.device(modelDevice));
         InferenceRuntime.ResolveCodecDType(codecPrecision, TorchSharp.torch.device(codecDevice));
@@ -240,6 +240,17 @@ internal sealed class TtsBackend(
             return (codec.Int8 ? ", int8 decoder" : "") + (ReferenceEquals(codec, sharedCodec) ? ", shared" : "");
         }
     }
+
+    /// <summary>
+    /// The model's and the codec's precision when none is given: int8 on the CPU (when it has AVX2), fp32 on CUDA.
+    /// On v4.1-Small-MF on the CPU, int8 synthesized 8 sentences in 16.8 to 16.9 s instead of 49.9 to 52.2 s, with
+    /// a log-mel difference from fp32 of 1.19 dB (ONNX's int8 DiT, the default there: 1.27 dB) and the same peak
+    /// memory (i7-13700H, 2026-12-15).
+    /// </summary>
+    internal static string DefaultPrecision(string device) => DefaultPrecision(device, IrodoriTts.Model.Linear.CpuInt8Supported);
+
+    internal static string DefaultPrecision(string device, bool cpuInt8Supported) =>
+        device.StartsWith("cuda", StringComparison.OrdinalIgnoreCase) || !cpuInt8Supported ? "fp32" : "int8";
 
     /// <summary>
     /// tf32 / bf16 run only on CUDA, int8 only on the CPU. A launcher that asks for one as a speed preference (a
