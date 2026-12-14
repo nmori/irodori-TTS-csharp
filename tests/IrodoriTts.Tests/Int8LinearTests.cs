@@ -85,6 +85,20 @@ public class Int8LinearTests
     }
 
     [Fact]
+    public void RejectsInputsThatAreNotRowsOfItsInputSize()
+    {
+        Assert.SkipUnless(Linear.CpuInt8Supported, "This CPU has no AVX2.");
+        using var _ = torch.NewDisposeScope();
+        var layer = Layer(64, 32, bias: false, seed: 8);
+        Assert.True(layer.UseCpuInt8());
+        using var g = torch.no_grad();
+        Assert.Throws<ArgumentException>(() => layer.forward(torch.randn(5, 63)));
+        Assert.Throws<ArgumentException>(() => layer.forward(torch.randn(64, 5)));
+        Assert.Throws<ArgumentException>(() => layer.forward(torch.tensor(1f)));
+        Assert.Equal(new long[] { 5, 32 }, layer.forward(torch.randn(5, 64)).shape);
+    }
+
+    [Fact]
     public void LeavesSizesTheKernelDoesNotTakeInFloat()
     {
         using var _ = torch.NewDisposeScope();

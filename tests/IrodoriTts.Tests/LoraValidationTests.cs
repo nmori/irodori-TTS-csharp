@@ -61,4 +61,46 @@ public class LoraValidationTests
         set.Use("base");
         Assert.True(model.forward(x).equal(before).all().item<bool>());
     }
+
+    private sealed class Wide : nn.Module<Tensor, Tensor>
+    {
+        private readonly Linear first;
+
+        public Wide() : base("Wide")
+        {
+            first = new Linear(64, 32, hasBias: false);
+            RegisterComponents();
+        }
+
+        public Linear First => first;
+
+        public override Tensor forward(Tensor x) => first.forward(x);
+    }
+
+    [Fact]
+    public void FullWeightReplacementsReachInt8LayersAndAreUndone()
+    {
+        Assert.SkipUnless(Linear.CpuInt8Supported, "This CPU has no AVX2.");
+        using var inference = torch.inference_mode();
+        torch.manual_seed(3);
+        var model = new Wide();
+        Assert.True(model.First.UseCpuInt8());
+        var x = torch.randn(new long[] { 5, 64 }, generator: new Generator(1));
+        var before = model.forward(x);
+        using var set = new LoraAdapterSet(model, torch.CPU, ScalarType.Float32);
+
+        // modules_to_save keeps the whole weight: 0.1 everywhere, so each output is 0.1 * the input's sum.
+        var adapter = Adapter(("base_model.model.first.modules_to_save.default.weight", [32, 64]));
+        Assert.StartsWith("info: loading LoRA adapter", set.Use(adapter));
+        var expected = (x.sum(1, keepdim: true) * 0.1).expand(5, 32);
+        var got = model.forward(x);
+        float diff = (got - expected).abs().max().item<float>();
+        Assert.True(diff < 0.05f * expected.abs().max().item<float>(), $"max diff {diff}");
+
+        set.Use("none");
+        Assert.True(model.forward(x).equal(before).all().item<bool>(), "the int8 weight was not restored");
+
+        var wrong = Adapter(("base_model.model.first.modules_to_save.default.weight", [32, 63]));
+        Assert.Throws<InvalidDataException>(() => set.Use(wrong));
+    }
 }

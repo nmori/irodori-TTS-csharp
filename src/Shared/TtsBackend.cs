@@ -89,7 +89,8 @@ internal sealed class TtsBackend(
             {
                 var device = discrete ? OnnxDevice.WebGpu : OnnxDevice.Cpu;
                 string repo = option("onnx-repo") ?? Environment.GetEnvironmentVariable("IRODORI_ONNX_REPO") ?? OnnxModelStore.DefaultRepo;
-                if (OnnxModelStore.FindInstalled(store, repo) is string installed)
+                string revision = option("onnx-revision") ?? Environment.GetEnvironmentVariable("IRODORI_ONNX_REVISION") ?? OnnxModelStore.DefaultRevision;
+                if (OnnxModelStore.FindInstalled(store, repo, revision) is string installed)
                 {
                     onnxDir = installed;
                     backend = "onnx";
@@ -98,9 +99,7 @@ internal sealed class TtsBackend(
                 }
                 if (!flag("no-onnx-download"))
                 {
-                    onnxAuto = new OnnxAutoPlan(store, repo,
-                        option("onnx-revision") ?? Environment.GetEnvironmentVariable("IRODORI_ONNX_REVISION") ?? OnnxModelStore.DefaultRevision,
-                        device);
+                    onnxAuto = new OnnxAutoPlan(store, repo, revision, device);
                 }
             }
         }

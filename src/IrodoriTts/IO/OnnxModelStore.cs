@@ -33,9 +33,11 @@ public sealed record OnnxModelStatus(
 /// </para>
 /// <para>
 /// Layout under the store root: <c>&lt;owner&gt;--&lt;name&gt;\&lt;commit&gt;\&lt;name&gt;\…</c> plus
-/// <c>&lt;commit&gt;\.complete</c> (written last) and <c>&lt;commit&gt;\.files.json</c> (the hashes). While
+/// <c>&lt;commit&gt;\.complete</c> (written last), <c>&lt;commit&gt;\.files.json</c> (the hashes) and
+/// <c>&lt;commit&gt;\.revisions</c> (the branch / tag names it was installed for, one a line). While
 /// installing, files arrive in <c>&lt;commit&gt;.download</c> (an interrupted run resumes them) and are moved into
-/// <c>&lt;commit&gt;.staging</c> once checked, which is renamed at the end. Only one process installs at a time.
+/// <c>&lt;commit&gt;.staging</c> once checked, which is renamed at the end. Installing and removing versions
+/// happen under the store's <c>.lock</c>, so only one process changes the store at a time.
 /// </para>
 /// </summary>
 public static partial class OnnxModelStore
@@ -44,6 +46,7 @@ public static partial class OnnxModelStore
     public const string DefaultRevision = "main";
     private const string CompleteMarker = ".complete";
     private const string FileList = ".files.json";
+    private const string RevisionList = ".revisions";
 
     /// <summary>The store folder of the ZIP-based installs (GitHub release, before 2026-12-15): reused, then removed.</summary>
     private const string LegacyStoreId = "irodori-v4.1-small-mf";
@@ -167,12 +170,39 @@ public static partial class OnnxModelStore
         return ParseRevision(repo, await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false));
     }
 
-    /// <summary>The most recently installed complete version of <paramref name="repo"/>: the model folder, or null.</summary>
-    public static string? FindInstalled(string root, string repo)
+    /// <summary>
+    /// The model folder of an installed version of <paramref name="repo"/> at <paramref name="revision"/>, or null:
+    /// the version of that commit, or for a branch or tag the most recently installed version that was installed
+    /// for it (what it pointed to then; <see cref="InstallAsync(string, string, string, Action{OnnxModelStatus}?, Action{string}, CancellationToken)"/>
+    /// moves to its current commit).
+    /// </summary>
+    public static string? FindInstalled(string root, string repo, string revision)
     {
         string dir = Path.Combine(root, StoreId(repo));
         if (!System.IO.Directory.Exists(dir)) return null;
-        return CompleteVersions(dir).Select(ModelFolder).FirstOrDefault(f => f is not null);
+        if (CommitId().IsMatch(revision)) return ModelFolder(Path.Combine(dir, revision));
+        return CompleteVersions(dir).Where(d => Revisions(d).Contains(revision)).Select(ModelFolder).FirstOrDefault(f => f is not null);
+    }
+
+    /// <summary>The branch / tag names a version directory was installed for.</summary>
+    private static HashSet<string> Revisions(string versionDir)
+    {
+        try
+        {
+            return File.ReadAllLines(Path.Combine(versionDir, RevisionList)).Select(l => l.Trim()).Where(l => l.Length > 0).ToHashSet(StringComparer.Ordinal);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new(StringComparer.Ordinal);
+        }
+    }
+
+    private static void RecordRevision(string versionDir, string? revision)
+    {
+        if (revision is null || CommitId().IsMatch(revision)) return;
+        var names = Revisions(versionDir);
+        if (!names.Add(revision)) return;
+        File.WriteAllLines(Path.Combine(versionDir, RevisionList), names.Order(StringComparer.Ordinal));
     }
 
     /// <summary>Version folders with the .complete marker, the most recently completed first.</summary>
@@ -205,33 +235,42 @@ public static partial class OnnxModelStore
     {
         report?.Invoke(new OnnxModelStatus("checking"));
         var version = await FetchVersionAsync(repo, revision, cancellationToken).ConfigureAwait(false);
-        return await InstallAsync(root, version, report, log, cancellationToken).ConfigureAwait(false);
+        return await InstallAsync(root, version, report, log, cancellationToken, revision).ConfigureAwait(false);
     }
 
+    /// <param name="revision">The branch or tag <paramref name="version"/> was resolved from, recorded for <see cref="FindInstalled"/>.</param>
     public static async Task<string> InstallAsync(string root, ModelVersion version, Action<OnnxModelStatus>? report,
-        Action<string> log, CancellationToken cancellationToken)
+        Action<string> log, CancellationToken cancellationToken, string? revision = null)
     {
         root = Path.GetFullPath(root);
         string storeDir = Path.Combine(root, StoreId(version.Repo));
         string versionDir = Path.Combine(storeDir, version.Commit);
+        string lockPath = Path.Combine(storeDir, ".lock");
+        System.IO.Directory.CreateDirectory(storeDir);
         if (ModelFolder(versionDir) is string ready)
         {
-            RemoveOtherVersions(root, storeDir, version.Commit);
+            // Installed: tidy up only if no other process is changing the store (it tidies up itself when done),
+            // rather than waiting for it.
+            await using var held = FileLock.TryAcquire(lockPath);
+            if (held is not null && ModelFolder(versionDir) is not null)
+            {
+                RecordRevision(versionDir, revision);
+                RemoveOtherVersions(root, storeDir, version.Commit);
+            }
             return ready;
         }
 
-        string downloads = versionDir + ".download";
-        System.IO.Directory.CreateDirectory(downloads);
-        await using (await FileLock.AcquireAsync(Path.Combine(storeDir, ".lock"),
+        await using (await FileLock.AcquireAsync(lockPath,
             () => log("[onnx] another process is installing the ONNX model; waiting ..."), cancellationToken).ConfigureAwait(false))
         {
             if (ModelFolder(versionDir) is null)
             {
                 await InstallFilesAsync(root, storeDir, version, report, log, cancellationToken).ConfigureAwait(false);
+                TryDelete(versionDir + ".download");
             }
+            RecordRevision(versionDir, revision);
+            RemoveOtherVersions(root, storeDir, version.Commit);
         }
-        try { System.IO.Directory.Delete(downloads, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-        RemoveOtherVersions(root, storeDir, version.Commit);
         return ModelFolder(versionDir) ?? throw new InvalidDataException($"ONNX model {version.Repo} {version.ShortCommit} did not install.");
     }
 

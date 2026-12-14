@@ -179,7 +179,7 @@ public sealed class OnnxModelStoreTests : IDisposable
         Assert.Equal(Weights, File.ReadAllBytes(Path.Combine(dir, "dit_step.onnx.data")));
         Assert.True(File.Exists(Path.Combine(dir, "tokenizer", "tokenizer.json")));
         Assert.False(File.Exists(Path.Combine(dir, ".gitattributes")));
-        Assert.Equal(dir, OnnxModelStore.FindInstalled(_root, Repo));
+        Assert.Equal(dir, OnnxModelStore.FindInstalled(_root, Repo, "main"));
         Assert.False(Directory.Exists(Path.Combine(_root, StoreId, commit + ".download")));
         Assert.False(Directory.Exists(Path.Combine(_root, StoreId, commit + ".staging")));
         // Every file comes from the resolved commit, not from the branch.
@@ -301,7 +301,7 @@ public sealed class OnnxModelStoreTests : IDisposable
 
         await Assert.ThrowsAsync<InvalidDataException>(() => Install());
 
-        Assert.Null(OnnxModelStore.FindInstalled(_root, Repo));
+        Assert.Null(OnnxModelStore.FindInstalled(_root, Repo, "main"));
     }
 
     [Fact]
@@ -351,25 +351,63 @@ public sealed class OnnxModelStoreTests : IDisposable
     }
 
     [Fact]
-    public void FindInstalledTakesTheLatestCompletedVersion()
+    public void FindInstalledTakesTheLatestVersionInstalledForTheRevision()
     {
-        string Make(string commit, DateTime completed)
+        string Make(char c, DateTime completed, params string[] revisions)
         {
+            string commit = new string(c, 40);
             string folder = Path.Combine(_root, StoreId, commit, Folder);
             Directory.CreateDirectory(folder);
             File.WriteAllText(Path.Combine(folder, "irodori_onnx.json"), "{}");
             string marker = Path.Combine(_root, StoreId, commit, ".complete");
             File.WriteAllText(marker, Folder + "\n");
             File.SetLastWriteTimeUtc(marker, completed);
+            File.WriteAllLines(Path.Combine(_root, StoreId, commit, ".revisions"), revisions);
             return folder;
         }
-        Make("ffff", new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
-        string newer = Make("0000", new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc));
-        Directory.CreateDirectory(Path.Combine(_root, StoreId, "1111", Folder));  // never finished
-        Directory.CreateDirectory(Path.Combine(_root, StoreId, "2222.download"));
+        string older = Make('f', new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc), "main", "v1");
+        string newer = Make('0', new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc), "main");
+        Directory.CreateDirectory(Path.Combine(_root, StoreId, new string('1', 40), Folder));  // never finished
+        Directory.CreateDirectory(Path.Combine(_root, StoreId, new string('2', 40) + ".download"));
 
-        Assert.Equal(newer, OnnxModelStore.FindInstalled(_root, Repo));
-        Assert.Null(OnnxModelStore.FindInstalled(_root, "owner/other"));
+        Assert.Equal(newer, OnnxModelStore.FindInstalled(_root, Repo, "main"));
+        Assert.Equal(older, OnnxModelStore.FindInstalled(_root, Repo, "v1"));
+        Assert.Equal(older, OnnxModelStore.FindInstalled(_root, Repo, new string('f', 40)));
+        Assert.Null(OnnxModelStore.FindInstalled(_root, Repo, "v2"));
+        Assert.Null(OnnxModelStore.FindInstalled(_root, Repo, new string('1', 40)));
+        Assert.Null(OnnxModelStore.FindInstalled(_root, "owner/other", "main"));
+    }
+
+    [Fact]
+    public async Task InstallRecordsTheRevisionItWasAskedFor()
+    {
+        string commit = _hub.Push(Model());
+        string dir = await Install();
+
+        Assert.Equal(dir, OnnxModelStore.FindInstalled(_root, Repo, "main"));
+        Assert.Null(OnnxModelStore.FindInstalled(_root, Repo, "other-branch"));
+        Assert.Equal(dir, OnnxModelStore.FindInstalled(_root, Repo, commit));
+    }
+
+    [Fact]
+    public async Task AnInstalledVersionLeavesTheStoreAloneWhileAnotherProcessHoldsTheLock()
+    {
+        string first = _hub.Push(Model());
+        await Install();
+        string second = _hub.Push(Model(Bytes(50_000, 2)));
+        await Install();
+        // Put the old version back, as if another process were still installing next to it.
+        string old = Path.Combine(_root, StoreId, first);
+        Directory.CreateDirectory(old);
+
+        await using (FileLock.TryAcquire(Path.Combine(_root, StoreId, ".lock")))
+        {
+            await Install();
+            Assert.True(Directory.Exists(old));
+        }
+        await Install();
+        Assert.False(Directory.Exists(old));
+        Assert.True(Directory.Exists(Path.Combine(_root, StoreId, second)));
     }
 
     [Fact]

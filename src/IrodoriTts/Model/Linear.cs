@@ -36,6 +36,8 @@ public sealed class Linear : nn.Module<Tensor, Tensor>
     private Tensor? _loraA, _loraB;
     private double _loraScaling;
     private Int8Conv1d? _cpuInt8;
+    // The layer's own packed weight while _cpuInt8 holds a replacement (SetCpuInt8Weight).
+    private Int8Conv1d? _cpuInt8Own;
     private int _cpuInt8Planes = 1;
 
     // The activations of the calling thread, quantized for _cpuInt8 (reused across layers and calls).
@@ -165,6 +167,39 @@ public sealed class Linear : nn.Module<Tensor, Tensor>
     }
 
     /// <summary>
+    /// Pack a float weight [out, in] for this int8 layer (a full-weight replacement, as a LoRA adapter's
+    /// <c>modules_to_save</c> carries), to pass to <see cref="SetCpuInt8Weight"/>.
+    /// </summary>
+    internal Int8Conv1d PackCpuInt8Weight(Tensor weight)
+    {
+        if (_cpuInt8 is null) throw new InvalidOperationException("The layer does not multiply in int8.");
+        if (weight.dim() != 2 || weight.shape[0] != OutFeatures || weight.shape[1] != InFeatures)
+        {
+            throw new ArgumentException($"Weight must be [{OutFeatures},{InFeatures}], got [{string.Join(",", weight.shape)}].");
+        }
+        using var _ = torch.NewDisposeScope();
+        var w = weight.detach().to(ScalarType.Float32).cpu().contiguous().data<float>().ToArray();
+        return new Int8Conv1d(w, ReadOnlySpan<float>.Empty, (int)OutFeatures, (int)InFeatures, 1, 1, 0, 0);
+    }
+
+    /// <summary>
+    /// Multiply by <paramref name="packed"/> (from <see cref="PackCpuInt8Weight"/>) in place of the layer's own
+    /// weight, or by the layer's own weight again for null.
+    /// </summary>
+    internal void SetCpuInt8Weight(Int8Conv1d? packed)
+    {
+        if (_cpuInt8 is null) throw new InvalidOperationException("The layer does not multiply in int8.");
+        if (packed is null)
+        {
+            if (_cpuInt8Own is not null) (_cpuInt8, _cpuInt8Own) = (_cpuInt8Own, null);
+            return;
+        }
+        if (packed.OutChannels != OutFeatures || packed.InChannels != InFeatures) throw new ArgumentException("The packed weight is for another layer size.");
+        _cpuInt8Own ??= _cpuInt8;
+        _cpuInt8 = packed;
+    }
+
+    /// <summary>
     /// <see cref="UseCpuInt8(bool)"/> for each <see cref="Linear"/> of <paramref name="model"/> whose name matches
     /// <paramref name="names"/>, with two planes where it also matches <paramref name="twoPlanes"/>; the number
     /// switched (0 on a CPU without AVX2).
@@ -251,6 +286,11 @@ public sealed class Linear : nn.Module<Tensor, Tensor>
         if (x.device_type != DeviceType.CPU || x.dtype != ScalarType.Float32)
         {
             throw new ArgumentException($"An int8 layer takes float32 input on the CPU, got {x.dtype} on {x.device}.");
+        }
+        // The kernel reads rows of InFeatures values: anything else would read or write past the tensors.
+        if (x.dim() == 0 || x.shape[^1] != InFeatures)
+        {
+            throw new ArgumentException($"An int8 layer takes [..., {InFeatures}] input, got [{string.Join(",", x.shape)}].");
         }
         var shape = x.shape.ToArray();
         shape[^1] = OutFeatures;

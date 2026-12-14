@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using IrodoriTts.Codec;
 using IrodoriTts.Model;
 using TorchSharp;
 using Parameter = TorchSharp.Modules.Parameter;
@@ -21,10 +22,12 @@ public sealed class LoraAdapter : IDisposable
 
     private readonly List<(Linear Layer, Tensor A, Tensor B, double Scaling)> _layers = new();
     private readonly List<(string Name, Parameter Target, Tensor Value)> _overrides = new();
+    // Full-weight replacements of int8 layers, which keep their weight packed for the kernel rather than as a parameter.
+    private readonly List<(Linear Layer, Int8Conv1d Weight)> _int8Overrides = new();
 
     public string Path { get; }
     public int LoraLayers => _layers.Count;
-    public int ReplacedParameters => _overrides.Count;
+    public int ReplacedParameters => _overrides.Count + _int8Overrides.Count;
 
     private LoraAdapter(string path) => Path = path;
 
@@ -85,6 +88,15 @@ public sealed class LoraAdapter : IDisposable
                     if (!tensor.shape.SequenceEqual(target.shape)) throw new InvalidDataException($"Adapter tensor '{rawKey}' does not match the model's [{string.Join(",", target.shape)}].");
                     adapter._overrides.Add((key, target, tensor.to(target.dtype).to(target.device).DetachFromDisposeScope()));
                 }
+                else if (key.EndsWith(".weight", StringComparison.Ordinal)
+                    && linears.TryGetValue(key[..^".weight".Length], out var int8Layer) && int8Layer.CpuInt8)
+                {
+                    if (tensor.dim() != 2 || tensor.shape[0] != int8Layer.OutFeatures || tensor.shape[1] != int8Layer.InFeatures)
+                    {
+                        throw new InvalidDataException($"Adapter tensor '{rawKey}' does not match the model's [{int8Layer.OutFeatures},{int8Layer.InFeatures}].");
+                    }
+                    adapter._int8Overrides.Add((int8Layer, int8Layer.PackCpuInt8Weight(tensor)));
+                }
                 else
                 {
                     throw new InvalidDataException($"Adapter tensor '{rawKey}' has no counterpart in the model.");
@@ -107,7 +119,7 @@ public sealed class LoraAdapter : IDisposable
                 adapter._layers.Add((layer, a.to(dtype).to(device).DetachFromDisposeScope(), b.to(dtype).to(device).DetachFromDisposeScope(), scaling));
             }
             if (loraB.Keys.Except(loraA.Keys).FirstOrDefault() is string orphan) throw new InvalidDataException($"LoRA layer '{orphan}' has lora_B but no lora_A.");
-            if (adapter._layers.Count == 0 && adapter._overrides.Count == 0) throw new InvalidDataException($"LoRA adapter has no tensors: {directory}");
+            if (adapter._layers.Count == 0 && adapter.ReplacedParameters == 0) throw new InvalidDataException($"LoRA adapter has no tensors: {directory}");
             return adapter;
         }
         catch
@@ -156,6 +168,7 @@ public sealed class LoraAdapter : IDisposable
         try
         {
             foreach (var (layer, a, b, scaling) in _layers) layer.SetLora(a, b, scaling);
+            foreach (var (layer, weight) in _int8Overrides) layer.SetCpuInt8Weight(weight);
             foreach (var (_, target, value) in _overrides)
             {
                 saved.Add((target, target.detach().clone().DetachFromDisposeScope()));
@@ -175,6 +188,7 @@ public sealed class LoraAdapter : IDisposable
     {
         using var _ = torch.no_grad();
         foreach (var (layer, _, _, _) in _layers) layer.ClearLora();
+        foreach (var (layer, _) in _int8Overrides) layer.SetCpuInt8Weight(null);
         foreach (var (target, value) in saved)
         {
             target.copy_(value);
@@ -192,6 +206,7 @@ public sealed class LoraAdapter : IDisposable
         foreach (var (_, _, value) in _overrides) value.Dispose();
         _layers.Clear();
         _overrides.Clear();
+        _int8Overrides.Clear();
     }
 }
 
