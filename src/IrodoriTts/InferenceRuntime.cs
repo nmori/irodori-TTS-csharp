@@ -29,13 +29,13 @@ public sealed class RuntimeOptions
     /// fp32 matrices in TF32 (a process-wide setting): RF sampling about a quarter faster, audio almost the same.
     /// bf16 is faster still but the sampling can drift to a different rendition of the sentence. "int8" (the CPU
     /// only) loads float32 weights and has the diffusion blocks' linear layers multiply in int8
-    /// (<see cref="Linear.UseCpuInt8(bool)"/>); on a CPU without AVX-VNNI it is fp32.
+    /// (<see cref="Linear.UseCpuInt8(bool)"/>); on a CPU without AVX2 it is fp32.
     /// </summary>
     public string ModelPrecision { get; init; } = "fp32";
     public string CodecDevice { get; init; } = "cpu";
     /// <summary>
     /// "fp32", "bf16" (requires CUDA) or "int8" (the CPU only: <see cref="DacVaeCodec.UseInt8Decoder"/>, fp32 on a CPU
-    /// without AVX-VNNI). The codec's convolutions use TF32 on the GPU either way (cuDNN default).
+    /// without AVX2). The codec's convolutions use TF32 on the GPU either way (cuDNN default).
     /// </summary>
     public string CodecPrecision { get; init; } = "fp32";
     /// <summary>Where encoded reference clips are kept across runs (null: memory only).</summary>

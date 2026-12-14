@@ -58,10 +58,10 @@ internal static class Cli
                                tf32: fp32 weights, TF32 matmuls on CUDA (RF ~25% faster, audio almost the same)
                                bf16: faster still, but may render the sentence differently
                                int8: the CPU only, the DiT's linear layers multiply in int8
-                                     (AVX-VNNI; fp32 on a CPU without it)
+                                     (AVX2 or AVX-VNNI; fp32 on a CPU without them)
           --codec-device <DEV>         Default: same as --model-device
           --codec-precision <P>        fp32 | bf16 | int8 (default fp32). int8: the CPU only, decodes with int8
-                                       convolutions (AVX-VNNI; fp32 on a CPU without it)
+                                       convolutions (AVX2 or AVX-VNNI; fp32 on a CPU without them)
 
         Sampling:
           --num-steps <N>              Default: 40 (RF) / 4 (MeanFlow)

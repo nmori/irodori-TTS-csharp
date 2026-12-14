@@ -28,21 +28,81 @@ public class Int8CodecTests
 
     // 50 output rows: 8 tiles of 6 and 2 rows left for the one-row tile.
     [Theory]
-    [InlineData(false, 1)]
-    [InlineData(true, 1)]
-    [InlineData(true, 2)]
-    public void VnniTilesMatchThePlainKernelBitForBit(bool accumulate, int planes)
+    [InlineData(Int8Kernel.AvxVnni, false, 1)]
+    [InlineData(Int8Kernel.AvxVnni, true, 1)]
+    [InlineData(Int8Kernel.AvxVnni, true, 2)]
+    [InlineData(Int8Kernel.Avx2, false, 1)]
+    [InlineData(Int8Kernel.Avx2, true, 1)]
+    [InlineData(Int8Kernel.Avx2, true, 2)]
+    public void VectorTilesMatchThePlainKernelBitForBit(Int8Kernel kernel, bool accumulate, int planes)
     {
-        Assert.SkipUnless(Int8Conv1d.Accelerated, "This CPU has no AVX-VNNI.");
+        Assert.SkipUnless(Int8Conv1d.IsSupported(kernel), $"This CPU has no {kernel}.");
         int ci = 64, co = 32, k = 7, dil = 3, len = 50;
         var conv = new Int8Conv1d(Random(co * ci * k, 1, 0.1f), Random(co, 2), co, ci, k, dil, 3 * dil, 3 * dil);
         var x = Rows(Random(len * ci, 3), ci, len, planes);
         var start = Random(len * co, 4);
-        var vnni = (float[])start.Clone();
+        var simd = (float[])start.Clone();
         var plain = (float[])start.Clone();
-        conv.Run(x, vnni, 0, accumulate);
-        conv.Run(x, plain, 0, accumulate, plain: true);
-        Assert.Equal(plain, vnni);
+        conv.Run(x, simd, 0, accumulate, kernel);
+        conv.Run(x, plain, 0, accumulate, Int8Kernel.Plain);
+        Assert.Equal(plain, simd);
+    }
+
+    // The AVX2 kernel's 16-bit pair sums are at their largest with weights of -128 (int8 checkpoints) and inputs
+    // of ±127; a layer as wide as the DiT's (1280 inputs) sums many of them.
+    [Theory]
+    [InlineData(Int8Kernel.AvxVnni)]
+    [InlineData(Int8Kernel.Avx2)]
+    public void VectorTilesMatchThePlainKernelAtTheExtremes(Int8Kernel kernel)
+    {
+        Assert.SkipUnless(Int8Conv1d.IsSupported(kernel), $"This CPU has no {kernel}.");
+        int ci = 1280, co = 48, len = 20;
+        var w = new sbyte[co * ci];
+        var rng = new System.Random(9);
+        for (int i = 0; i < w.Length; i++) w[i] = (sbyte)(i % 3 == 0 ? -128 : i % 3 == 1 ? 127 : rng.Next(-128, 128));
+        var conv = new Int8Conv1d(w, Random(co, 10, 0.01f), Random(co, 11), co, ci);
+        var xf = new float[len * ci];
+        for (int i = 0; i < xf.Length; i++) xf[i] = (i / ci) % 2 == 0 ? (i % 2 == 0 ? 1 : -1) : (i % 5 == 0 ? -1 : 1);
+        var x = Rows(xf, ci, len);
+        var simd = new float[len * co];
+        var plain = new float[len * co];
+        conv.Run(x, simd, 0, accumulate: false, kernel);
+        conv.Run(x, plain, 0, accumulate: false, Int8Kernel.Plain);
+        Assert.Equal(plain, simd);
+    }
+
+    [Fact]
+    public void KernelSelectionPicksTheFastestKernelThatPassesItsSelfTest()
+    {
+        foreach (var kernel in new[] { Int8Kernel.AvxVnni, Int8Kernel.Avx2 })
+        {
+            Assert.Equal(Int8Conv1d.IsSupported(kernel), Int8Conv1d.SelfTest(kernel));
+        }
+        var expected = Environment.GetEnvironmentVariable("IRODORI_INT8_KERNEL") is { Length: > 0 } ? Int8Conv1d.SimdKernel
+            : Int8Conv1d.IsSupported(Int8Kernel.AvxVnni) ? Int8Kernel.AvxVnni
+            : Int8Conv1d.IsSupported(Int8Kernel.Avx2) ? Int8Kernel.Avx2 : Int8Kernel.Plain;
+        Assert.Equal(expected, Int8Conv1d.SimdKernel);
+    }
+
+    [Fact]
+    public void SinSquaredStaysCloseToTheDoublePrecisionValue()
+    {
+        var rng = new System.Random(12);
+        foreach (var (limit, tolerance) in new[] { (1e4, 5e-7), (1e5, 1e-4) })
+        {
+            for (int i = 0; i < 200_000; i++)
+            {
+                float t = (float)((rng.NextDouble() * 2 - 1) * limit);
+                float got = Int8Decoder.SinSquared(System.Runtime.Intrinsics.Vector256.Create(t))[3];
+                double want = Math.Sin(t) * Math.Sin(t);
+                Assert.True(Math.Abs(got - want) < tolerance, $"t={t}: {got} against {want}");
+            }
+        }
+        foreach (float t in new[] { 1e7f, -3e9f, float.MaxValue })
+        {
+            float got = Int8Decoder.SinSquared(System.Runtime.Intrinsics.Vector256.Create(t))[0];
+            Assert.InRange(got, 0f, 1f);
+        }
     }
 
     [Theory]
@@ -96,7 +156,7 @@ public class Int8CodecTests
     [Fact]
     public void Int8DecoderFindsTheLayersByTheirNames()
     {
-        Assert.SkipUnless(Int8Conv1d.Accelerated, "This CPU has no AVX-VNNI.");
+        Assert.SkipUnless(Int8Conv1d.Accelerated, "This CPU has no AVX2.");
         using var _ = torch.NewDisposeScope();
         // A small DACVAE with random weights: two upsampling blocks of stride 2 (hop 4).
         var model = new DacVaeModel(new DacVaeConfig
@@ -133,7 +193,7 @@ public class Int8CodecTests
     {
         var weights = Environment.GetEnvironmentVariable("IRODORI_TEST_CODEC");
         Assert.SkipWhen(string.IsNullOrEmpty(weights) || !File.Exists(weights), "Set IRODORI_TEST_CODEC to a DACVAE weights.pth.");
-        Assert.SkipUnless(Int8Conv1d.Accelerated, "This CPU has no AVX-VNNI.");
+        Assert.SkipUnless(Int8Conv1d.Accelerated, "This CPU has no AVX2.");
 
         using var codec = DacVaeCodec.Load(weights!, torch.CPU);
         codec.DecodeChunkFrames = 0;

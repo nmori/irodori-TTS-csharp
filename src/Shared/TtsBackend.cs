@@ -204,7 +204,11 @@ internal sealed class TtsBackend(
             SharedCodec = sharedCodec,
         };
         bool modelInt8 = plan.Precision.Trim().Equals("int8", StringComparison.OrdinalIgnoreCase);
-        if (modelInt8 && !IrodoriTts.Model.Linear.CpuInt8Supported) log("[backend] model int8 needs AVX-VNNI, which this CPU lacks; the model runs in fp32");
+        if (modelInt8 && !IrodoriTts.Model.Linear.CpuInt8Supported) log("[backend] model int8 needs AVX2, which this CPU lacks; the model runs in fp32");
+        if (modelInt8 || plan.CodecPrecision.Trim().Equals("int8", StringComparison.OrdinalIgnoreCase))
+        {
+            log($"[backend] int8 kernel: {IrodoriTts.Codec.Int8Decoder.KernelDescription}");
+        }
         if (IrodoriTts.V5.InferenceRuntimeV5.IsV5Checkpoint(plan.Checkpoint))
         {
             var v5 = IrodoriTts.V5.InferenceRuntimeV5.Load(runtimeOptions);
@@ -232,7 +236,7 @@ internal sealed class TtsBackend(
         string Shared(IrodoriTts.Codec.DacVaeCodec codec)
         {
             bool wantInt8 = plan.CodecPrecision.Trim().Equals("int8", StringComparison.OrdinalIgnoreCase);
-            if (wantInt8 && !codec.Int8) log("[backend] codec int8 needs AVX-VNNI, which this CPU lacks; the codec decodes in fp32");
+            if (wantInt8 && !codec.Int8) log("[backend] codec int8 needs AVX2, which this CPU lacks; the codec decodes in fp32");
             return (codec.Int8 ? ", int8 decoder" : "") + (ReferenceEquals(codec, sharedCodec) ? ", shared" : "");
         }
     }

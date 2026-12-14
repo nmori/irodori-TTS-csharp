@@ -30,14 +30,22 @@ public sealed class Int8Decoder
     private float[] _x = [], _y = [];
     private readonly QuantizedRows _q = new();
 
-    /// <summary>Use the plain (non-VNNI) kernels: the reference in tests.</summary>
+    /// <summary>Use the plain (non-vector) kernels: the reference in tests.</summary>
     internal bool Plain { get; set; }
 
     /// <summary>
-    /// Whether this CPU runs the decoder at speed (it has AVX-VNNI). Without it the plain kernels give the same
-    /// result, far slower than LibTorch's or ONNX Runtime's float32 decoder.
+    /// Whether this CPU runs the decoder at speed (it has AVX2 or AVX-VNNI: <see cref="Int8Conv1d.SimdKernel"/>).
+    /// Without them the plain kernels give the same result, far slower than LibTorch's or ONNX Runtime's float32
+    /// decoder.
     /// </summary>
     public static bool Supported => Int8Conv1d.Accelerated;
+
+    /// <summary>
+    /// The int8 kernel this process uses (for the decoder and the DiT's int8 linear layers), with the reason when it
+    /// is below what the CPU reports (<c>IRODORI_INT8_KERNEL</c>, or a kernel that failed its self-test).
+    /// </summary>
+    public static string KernelDescription =>
+        Int8Conv1d.SimdKernelNote is { } note ? $"{Int8Conv1d.SimdKernel} ({note})" : Int8Conv1d.SimdKernel.ToString();
 
     private sealed record Snake(float[] Alpha, float[] InvAlpha);
     private sealed record Unit(Snake Snake1, Int8Conv1d Conv1, Snake Snake2, Int8Conv1d Conv2);
@@ -246,7 +254,7 @@ public sealed class Int8Decoder
         }
     }
 
-    private static float MaxAbs(ReadOnlySpan<float> row) => MathF.Abs(System.Numerics.Tensors.TensorPrimitives.MaxMagnitude(row));
+    private static float MaxAbs(ReadOnlySpan<float> row) => QuantizedRows.MaxAbs(row);
 
     /// <summary>Snake <c>x + sin(αx)² / α</c> of one row into <paramref name="dst"/>; returns its largest magnitude.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -259,13 +267,11 @@ public sealed class Int8Decoder
             for (; i + 8 <= n; i += 8)
             {
                 var xv = Vector256.Load(x + i);
-                var s = Vector256.Sin(Vector256.Load(a + i) * xv);
-                var y = xv + Vector256.Load(inv + i) * (s * s);
+                var y = Vector256.FusedMultiplyAdd(Vector256.Load(inv + i), SinSquared(Vector256.Load(a + i) * xv), xv);
                 y.Store(d + i);
                 vmax = Vector256.Max(vmax, Vector256.Abs(y));
             }
-            var h = Vector128.Max(vmax.GetLower(), vmax.GetUpper());
-            float max = MathF.Max(MathF.Max(h[0], h[1]), MathF.Max(h[2], h[3]));
+            float max = QuantizedRows.HorizontalMax(vmax);
             for (; i < n; i++)
             {
                 float s = MathF.Sin(a[i] * x[i]);
@@ -274,6 +280,32 @@ public sealed class Int8Decoder
             }
             return max;
         }
+    }
+
+    /// <summary>
+    /// sin(t)² in float32: t reduced by multiples of π (Cody-Waite, three parts) to u in [-π/2, π/2] (clamped, so
+    /// the result stays in [0, 1]), then the odd Taylor polynomial of degree 11. Measured absolute error against
+    /// double: 3.3e-7 for |t| below 1e4, 5e-5 to 1e5, 8e-3 to 1e6 (Vector256.Sin squared: 6e-8). In the Snake,
+    /// <c>x + sin(αx)² / α</c>, the error over |α| stays below float32's rounding step of x (|t| times 6e-8 over
+    /// |α|) from |t| = 1e4 up, and below the 8- or 16-bit rounding the output gets right after everywhere (the
+    /// decoder's α run from -0.18 to 3.75). Vector256.Sin computes
+    /// in double and took 8.5 ns per value in the decoder's Snake against 0.5 ns for this (i7-13700H, 2026-12-15).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Vector256<float> SinSquared(Vector256<float> t)
+    {
+        var k = Vector256.Round(t * (1f / MathF.PI));
+        var u = Vector256.FusedMultiplyAdd(k, Vector256.Create(-3.140625f), t);
+        u = Vector256.FusedMultiplyAdd(k, Vector256.Create(-9.67502593994140625e-4f), u);
+        u = Vector256.FusedMultiplyAdd(k, Vector256.Create(-1.509957990978376432e-7f), u);
+        u = Vector256.Min(Vector256.Max(u, Vector256.Create(-MathF.PI / 2)), Vector256.Create(MathF.PI / 2));
+        var u2 = u * u;
+        var p = Vector256.FusedMultiplyAdd(u2, Vector256.Create(-2.5052108385441718775e-8f), Vector256.Create(2.7557319223985890653e-6f));
+        p = Vector256.FusedMultiplyAdd(u2, p, Vector256.Create(-1.9841269841269841270e-4f));
+        p = Vector256.FusedMultiplyAdd(u2, p, Vector256.Create(8.3333333333333333333e-3f));
+        p = Vector256.FusedMultiplyAdd(u2, p, Vector256.Create(-1.6666666666666666667e-1f));
+        var sin = Vector256.FusedMultiplyAdd(u2 * u, p, u);
+        return sin * sin;
     }
 
     /// <summary>Snake, the mono output convolution (float32) and tanh.</summary>

@@ -1,4 +1,3 @@
-using TensorPrimitives = System.Numerics.Tensors.TensorPrimitives;
 using System.Text.RegularExpressions;
 using IrodoriTts.Codec;
 using TorchSharp;
@@ -75,7 +74,7 @@ public sealed class Linear : nn.Module<Tensor, Tensor>
     /// <summary>Whether the layer multiplies in int8 on the CPU (<see cref="UseCpuInt8(bool)"/>).</summary>
     public bool CpuInt8 => _cpuInt8 is not null;
 
-    /// <summary>Whether this CPU can run <see cref="UseCpuInt8(bool)"/> (it has AVX-VNNI).</summary>
+    /// <summary>Whether this CPU can run <see cref="UseCpuInt8(bool)"/> (it has AVX2 or AVX-VNNI).</summary>
     public static bool CpuInt8Supported => Int8Conv1d.Accelerated;
 
     /// <summary>
@@ -114,8 +113,8 @@ public sealed class Linear : nn.Module<Tensor, Tensor>
     /// <summary>
     /// Multiply in int8 from now on: the weight is quantized per output row (or taken as is from an int8 checkpoint)
     /// and packed for <see cref="Int8Conv1d"/>, and the float32 weight is released. Each call quantizes its input
-    /// rows to 8 bits, one scale per row, and sums the products as integers with AVX-VNNI. The layer must be a
-    /// float32 one on the CPU. Returns false, changing nothing, on a CPU without AVX-VNNI or for sizes the kernel
+    /// rows to 8 bits, one scale per row, and sums the products as integers with AVX-VNNI or AVX2. The layer
+    /// must be a float32 one on the CPU. Returns false, changing nothing, on a CPU without AVX2 or for sizes the kernel
     /// does not take (inputs in multiples of 32, outputs of 16).
     /// </summary>
     /// <param name="twoPlanes">
@@ -168,7 +167,7 @@ public sealed class Linear : nn.Module<Tensor, Tensor>
     /// <summary>
     /// <see cref="UseCpuInt8(bool)"/> for each <see cref="Linear"/> of <paramref name="model"/> whose name matches
     /// <paramref name="names"/>, with two planes where it also matches <paramref name="twoPlanes"/>; the number
-    /// switched (0 on a CPU without AVX-VNNI).
+    /// switched (0 on a CPU without AVX2).
     /// </summary>
     public static int UseCpuInt8(nn.Module model, Regex names, Regex? twoPlanes = null)
     {
@@ -272,7 +271,7 @@ public sealed class Linear : nn.Module<Tensor, Tensor>
             {
                 var v = new ReadOnlySpan<float>((float*)src + r * inF, inF);
                 if (residual is null) q.SetRow((int)r, v);
-                else q.SetRow((int)r, v, MathF.Abs(TensorPrimitives.MaxMagnitude(v)), residual);
+                else q.SetRow((int)r, v, QuantizedRows.MaxAbs(v), residual);
             }
             return residual;
         }, _ => { });

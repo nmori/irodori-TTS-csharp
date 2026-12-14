@@ -135,8 +135,8 @@ public sealed class DacVaeCodec : IDisposable
     /// <summary>
     /// Decode with int8 convolutions on the CPU (<see cref="Int8Decoder"/>): on a Core i7-13700H the decoding of
     /// 53 s of speech took 5.8 to 6.0 s instead of 23.9 to 24.0 s, at an SNR of about 32 dB against the float32
-    /// decoder (2026-12-14). Needs AVX-VNNI and a float32 codec on the CPU; returns false (and changes nothing) when
-    /// this CPU lacks AVX-VNNI. Encoding is unchanged.
+    /// decoder (2026-12-14). Needs AVX2 (or AVX-VNNI) and a float32 codec on the CPU; returns false (and changes nothing)
+    /// when this CPU lacks both. Encoding is unchanged.
     /// </summary>
     public bool UseInt8Decoder()
     {

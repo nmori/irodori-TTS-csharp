@@ -520,7 +520,7 @@ internal static class Args
                                      tf32: TF32 matmuls on CUDA (RF ~25% faster, audio almost the same);
                                      bf16: faster still, but may render the sentence differently
                                      (tf32 / bf16 fall back to fp32 on the CPU);
-                                     int8: the CPU only, the DiT's linear layers multiply in int8 (AVX-VNNI)
+                                     int8: the CPU only, the DiT's linear layers multiply in int8 (AVX2)
           --no-cuda-download         Do not download the CUDA build of LibTorch on an NVIDIA PC (use the CPU)
           --cuda-runtime-dir <DIR>   Keep / find the CUDA build of LibTorch in DIR. Default: downloaded once,
                                      when an NVIDIA driver is present, to %IRODORI_TTS_CACHE%\runtime or else

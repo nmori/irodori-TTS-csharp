@@ -39,9 +39,9 @@ public sealed class OnnxRuntimeOptions
     public bool? DecoderFp16 { get; init; }
 
     /// <summary>
-    /// Decode with the runtime's own int8 decoder (<see cref="Int8Decoder"/>, on the CPU with AVX-VNNI) from
+    /// Decode with the runtime's own int8 decoder (<see cref="Int8Decoder"/>, on the CPU with AVX2) from
     /// <c>dacvae_decoder_weights.safetensors</c> when the folder has it, instead of <c>dacvae_decoder.onnx</c>:
-    /// null (default) = on the CPU only, on a CPU with AVX-VNNI. On a Core i7-13700H (14 threads) the decoding of
+    /// null (default) = on the CPU only, on a CPU with AVX2. On a Core i7-13700H (14 threads) the decoding of
     /// 51 s of speech took 5.1 to 5.4 s instead of 23.8 to 24.0 s (2026-12-14); the audio differs from the float32
     /// decoder's by an SNR of about 30 dB.
     /// </summary>
