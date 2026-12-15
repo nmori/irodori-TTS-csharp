@@ -26,7 +26,7 @@ public class Int8LinearTests
     [InlineData(true, 36)]  // the weights' rounding is then most of the error
     public void StaysCloseToTheFloatLayer(bool twoPlanes, double minSnr)
     {
-        Assert.SkipUnless(Linear.CpuInt8Supported, "This CPU has no AVX-VNNI.");
+        Assert.SkipUnless(Linear.CpuInt8Supported, "This CPU has no AVX2.");
         using var _ = torch.NewDisposeScope();
         var layer = Layer(256, 96, bias: true, seed: 1);
         torch.manual_seed(2);
@@ -47,7 +47,7 @@ public class Int8LinearTests
     [Fact]
     public void TakesAnInt8CheckpointsValuesAsTheyAre()
     {
-        Assert.SkipUnless(Linear.CpuInt8Supported, "This CPU has no AVX-VNNI.");
+        Assert.SkipUnless(Linear.CpuInt8Supported, "This CPU has no AVX2.");
         using var _ = torch.NewDisposeScope();
         var layer = Layer(128, 48, bias: false, seed: 3);
         torch.manual_seed(4);
@@ -67,7 +67,7 @@ public class Int8LinearTests
     [Fact]
     public void KeepsBiasAndLora()
     {
-        Assert.SkipUnless(Linear.CpuInt8Supported, "This CPU has no AVX-VNNI.");
+        Assert.SkipUnless(Linear.CpuInt8Supported, "This CPU has no AVX2.");
         using var _ = torch.NewDisposeScope();
         var layer = Layer(64, 32, bias: true, seed: 5);
         torch.manual_seed(6);
