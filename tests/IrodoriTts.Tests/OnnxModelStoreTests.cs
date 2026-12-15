@@ -242,6 +242,27 @@ public sealed class OnnxModelStoreTests : IDisposable
         Assert.Equal(0, _hub.FileRequests("irodori_onnx.json"));
     }
 
+    [Theory]
+    [InlineData(true)]   // truncated
+    [InlineData(false)]  // same size, other bytes
+    public async Task AStagedFileDamagedSinceAnInterruptedRunIsFetchedAgain(bool truncated)
+    {
+        string commit = _hub.Push(Model());
+        // An interrupted run had checked and moved this file in; it was damaged afterwards.
+        string staged = Path.Combine(_root, StoreId, commit + ".staging", Folder, "dit_step.onnx.data");
+        Directory.CreateDirectory(Path.GetDirectoryName(staged)!);
+        var damaged = truncated ? Weights[..(Weights.Length / 2)] : (byte[])Weights.Clone();
+        if (!truncated) damaged[7] ^= 0xFF;
+        File.WriteAllBytes(staged, damaged);
+        var log = new List<string>();
+
+        string dir = await Install(log);
+
+        Assert.Equal(Weights, File.ReadAllBytes(Path.Combine(dir, "dit_step.onnx.data")));
+        Assert.Equal(1, _hub.FileRequests("dit_step.onnx.data"));
+        Assert.Contains(log, l => l.Contains("does not match"));
+    }
+
     [Fact]
     public async Task ACopyLeftByAnInterruptedRunIsRemoved()
     {

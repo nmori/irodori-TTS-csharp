@@ -311,7 +311,15 @@ public static partial class OnnxModelStore
             var reuse = ReuseSources(root, storeDir, version.Commit);
             foreach (var f in version.Files)
             {
-                if (File.Exists(Local(folder, f))) continue;  // checked and moved in by an earlier run
+                // Moved in by an earlier run once checked; checked again, since it may have been damaged since.
+                string staged = Local(folder, f);
+                if (File.Exists(staged))
+                {
+                    if (new FileInfo(staged).Length == f.Bytes
+                        && await HashAsync(staged, f.Sha256, cancellationToken).ConfigureAwait(false) == f.Hash) continue;
+                    log($"[onnx] {f.Path} from the interrupted install does not match; fetching it again");
+                    File.Delete(staged);
+                }
                 string? from = null;
                 foreach (var source in reuse)
                 {
