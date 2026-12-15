@@ -87,7 +87,10 @@ internal sealed class TtsBackend(
             bool discrete = OnnxInferenceRuntime.HasDiscreteWebGpu();
             if (flag("onnx-auto") || (discrete && !cuda && !LibTorchRuntime.HasNvidiaDriver))
             {
-                var device = discrete ? OnnxDevice.WebGpu : OnnxDevice.Cpu;
+                // --onnx-device wins over the detection, as in the load below: the files picked are the ones it opens.
+                var device = option("onnx-device") is string chosen
+                    ? (chosen.Equals("cpu", StringComparison.OrdinalIgnoreCase) ? OnnxDevice.Cpu : OnnxDevice.WebGpu)
+                    : discrete ? OnnxDevice.WebGpu : OnnxDevice.Cpu;
                 string repo = option("onnx-repo") ?? Environment.GetEnvironmentVariable("IRODORI_ONNX_REPO") ?? OnnxModelStore.DefaultRepo;
                 string revision = option("onnx-revision") ?? Environment.GetEnvironmentVariable("IRODORI_ONNX_REVISION") ?? OnnxModelStore.DefaultRevision;
                 var files = OnnxFiles(device, option, flag);

@@ -182,7 +182,7 @@ public static partial class OnnxModelStore
         string dir = Path.Combine(root, StoreId(repo));
         if (!System.IO.Directory.Exists(dir)) return null;
         string? Usable(string versionDir) =>
-            ModelFolder(versionDir) is string folder && MissingFiles(versionDir, folder, select).Count == 0 ? folder : null;
+            ModelFolder(versionDir) is string folder && MissingFiles(versionDir, folder, select) is [] ? folder : null;
         if (CommitId().IsMatch(revision)) return Usable(Path.Combine(dir, revision));
         return CompleteVersions(dir).Where(d => Revisions(d).Contains(revision)).Select(Usable).FirstOrDefault(f => f is not null);
     }
@@ -204,15 +204,18 @@ public static partial class OnnxModelStore
     /// <summary>
     /// The files <paramref name="select"/> picks from an installed version's list (<c>.files.json</c>) that its
     /// model folder does not have. Files only arrive in the folder once checked, so the ones there are complete.
-    /// A version without the list (installed before it was kept) counts as whole.
+    /// A version without the list (installed before it was kept) counts as whole; one whose list cannot be read
+    /// does not (null), so that an install looks at it again.
     /// </summary>
-    private static List<string> MissingFiles(string versionDir, string folder, FileSelector? select)
+    private static List<string>? MissingFiles(string versionDir, string folder, FileSelector? select)
     {
         if (select is null) return [];
+        string list = Path.Combine(versionDir, FileList);
+        if (!File.Exists(list)) return [];
         Dictionary<string, string>? hashes = null;
-        try { hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(Path.Combine(versionDir, FileList))); }
+        try { hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(list)); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
-        if (hashes is null) return [];
+        if (hashes is null) return null;
         var picked = select(hashes.Keys.Order(StringComparer.Ordinal).ToList());
         return picked.Where(p => !File.Exists(Path.Combine(folder, p.Replace('/', Path.DirectorySeparatorChar)))).ToList();
     }
@@ -244,7 +247,23 @@ public static partial class OnnxModelStore
         if (!names.Add(revision)) return;
         string list = Path.Combine(versionDir, RevisionList);
         File.WriteAllLines(list + ".tmp", names.Order(StringComparer.Ordinal));
-        File.Move(list + ".tmp", list, overwrite: true);
+        await ReplaceAsync(list + ".tmp", list, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Put <paramref name="tmp"/> in place of <paramref name="path"/> in one step, so that a reader sees the old
+    /// file or the new one. Windows refuses while a reader has the old one open: tried again a few times.
+    /// </summary>
+    private static async Task ReplaceAsync(string tmp, string path, CancellationToken cancellationToken)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try { File.Move(tmp, path, overwrite: true); return; }
+            catch (Exception ex) when (attempt < 20 && ex is IOException or UnauthorizedAccessException)
+            {
+                await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>Version folders with the .complete marker, the most recently completed first.</summary>
@@ -451,8 +470,11 @@ public static partial class OnnxModelStore
         }
 
         // The list holds every file of the version, also the ones left out: what a later selection can add.
-        File.WriteAllText(Path.Combine(staging, FileList), JsonSerializer.Serialize(
+        // Replaced in one step: another process may be reading it (FindInstalled takes no lock).
+        string fileList = Path.Combine(staging, FileList);
+        File.WriteAllText(fileList + ".tmp", JsonSerializer.Serialize(
             version.Files.ToDictionary(f => f.Path, f => (f.Sha256 ? "sha256:" : "git:") + f.Hash)));
+        await ReplaceAsync(fileList + ".tmp", fileList, cancellationToken).ConfigureAwait(false);
         if (intoInstalled)
         {
             log($"[onnx] added to ONNX model {version.Repo} {version.ShortCommit}");
