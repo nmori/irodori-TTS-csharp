@@ -173,47 +173,15 @@ public static partial class OnnxModelStore
     /// <summary>
     /// The model folder of an installed version of <paramref name="repo"/> at <paramref name="revision"/>, or null:
     /// the version of that commit, or for a branch or tag the most recently installed version that was installed
-    /// for it (what it pointed to then; <see cref="InstallAsync(string, string, string, Action{OnnxModelStatus}?, Action{string}, CancellationToken, FileSelector?)"/>
-    /// moves to its current commit). With <paramref name="select"/>, only a version that has the files it picks.
+    /// for it (what it pointed to then; <see cref="InstallAsync(string, string, string, Action{OnnxModelStatus}?, Action{string}, CancellationToken)"/>
+    /// moves to its current commit).
     /// </summary>
-    public static string? FindInstalled(string root, string repo, string revision, FileSelector? select = null)
+    public static string? FindInstalled(string root, string repo, string revision)
     {
         string dir = Path.Combine(root, StoreId(repo));
         if (!System.IO.Directory.Exists(dir)) return null;
-        string? Usable(string versionDir) =>
-            ModelFolder(versionDir) is string folder && MissingFiles(versionDir, folder, select).Count == 0 ? folder : null;
-        if (CommitId().IsMatch(revision)) return Usable(Path.Combine(dir, revision));
-        return CompleteVersions(dir).Where(d => Revisions(d).Contains(revision)).Select(Usable).FirstOrDefault(f => f is not null);
-    }
-
-    /// <summary>
-    /// Picks the files of a version to install from all of its files (paths relative to the model folder, with '/'):
-    /// for example only the graphs the runtime opens on this device (<c>OnnxInferenceRuntime.FilesToOpen</c>).
-    /// <c>irodori_onnx.json</c> is always installed.
-    /// </summary>
-    public delegate IEnumerable<string> FileSelector(IReadOnlyList<string> files);
-
-    private static IReadOnlyList<ModelFile> Selected(IReadOnlyList<ModelFile> files, FileSelector? select)
-    {
-        if (select is null) return files;
-        var picked = select(files.Select(f => f.Path).ToList()).ToHashSet(StringComparer.Ordinal);
-        return files.Where(f => picked.Contains(f.Path) || f.Path == "irodori_onnx.json").ToList();
-    }
-
-    /// <summary>
-    /// The files <paramref name="select"/> picks from an installed version's list (<c>.files.json</c>) that its
-    /// model folder does not have. Files only arrive in the folder once checked, so the ones there are complete.
-    /// A version without the list (installed before it was kept) counts as whole.
-    /// </summary>
-    private static List<string> MissingFiles(string versionDir, string folder, FileSelector? select)
-    {
-        if (select is null) return [];
-        Dictionary<string, string>? hashes = null;
-        try { hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(Path.Combine(versionDir, FileList))); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
-        if (hashes is null) return [];
-        var picked = select(hashes.Keys.Order(StringComparer.Ordinal).ToList());
-        return picked.Where(p => !File.Exists(Path.Combine(folder, p.Replace('/', Path.DirectorySeparatorChar)))).ToList();
+        if (CommitId().IsMatch(revision)) return ModelFolder(Path.Combine(dir, revision));
+        return CompleteVersions(dir).Where(d => Revisions(d).Contains(revision)).Select(ModelFolder).FirstOrDefault(f => f is not null);
     }
 
     /// <summary>The branch / tag names a version directory was installed for.</summary>
