@@ -555,13 +555,17 @@ dotnet publish src/IrodoriTts.Server -c Release -r win-x64 --self-contained true
 ### サーバーによるモデルの自動取得
 
 `--onnx-dir` を渡さなくても、**NVIDIA 以外の単体 GPU**（AMD Radeon、Intel Arc など）の PC では、
-`irodori-tts-server` が ONNX モデル（MeanFlow 版、約 3.8 GB）を Hugging Face の
+`irodori-tts-server` が ONNX モデル（MeanFlow 版）を Hugging Face の
 [mikasa0231/Irodori-TTS-v4.1-Small-MF-ONNX](https://huggingface.co/mikasa0231/Irodori-TTS-v4.1-Small-MF-ONNX) から自動で取得して切り替えます。
+取得するのは、その PC で使うファイルだけです（リポジトリ全体は約 4.1 GB。WebGPU では約 3.4 GB、AVX-VNNI のある CPU では
+int8 の DiT と int8 デコーダーの重みだけで約 2.2 GB、AVX2 だけの CPU では約 3.4 GB）。
 
 1. 起動直後は、すぐ使える TorchSharp CPU + MeanFlow 版で受け付けます
 2. 裏でリポジトリの `main` をコミットに解決し、そのコミットのファイルを `%LOCALAPPDATA%\IrodoriTts\onnx`
    （`IRODORI_TTS_CACHE` があればその下の `onnx`）に取得します。ファイルごとに Hub の示すハッシュ（大きいファイルは SHA-256、
-   ほかは git の blob ID）を確かめ、途中で切れたら続きから取り直します
+   ほかは git の blob ID）を確かめ、途中で切れたら続きから取り直します。ファイルは、ランタイムがそのデバイスとオプション
+   （`--onnx-dit-float` / `--onnx-decoder-fp32`）で開くもの（`OnnxInferenceRuntime.FilesToOpen`）を選びます。
+   あとでオプションやデバイスが変わって別のファイルが要るようになったら、その分だけを取得した版に足します
 3. そろったら完了の印を書き、ONNX モデルを読み込んでウォームアップし、合成の合間に切り替えます
    （合成中のリクエストは終わるのを待ちます）。以前のエンジンは解放します
 4. 次回からは最初から ONNX モデルで起動します。リポジトリが更新されると、**変わったファイルだけ**を取得し

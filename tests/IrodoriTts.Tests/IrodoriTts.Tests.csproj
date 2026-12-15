@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\IrodoriTts\IrodoriTts.csproj" />
+    <ProjectReference Include="..\..\src\IrodoriTts.Onnx\IrodoriTts.Onnx.csproj" />
   </ItemGroup>
 
   <ItemGroup>

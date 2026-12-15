@@ -29,7 +29,8 @@ public sealed record OnnxModelStatus(
 /// A version is a commit of the repository: the branch (or tag) is resolved to its commit, and every file is
 /// fetched from that commit and checked against the hash the Hub lists for it (SHA-256 of large files, the git
 /// blob id of the others). A file that an installed version already has with the same hash is copied from it
-/// rather than downloaded, so an update fetches only the files that changed.
+/// rather than downloaded, so an update fetches only the files that changed. A <see cref="FileSelector"/> limits
+/// an install to the files the engine opens on this device; files a later selection needs are added to it.
 /// </para>
 /// <para>
 /// Layout under the store root: <c>&lt;owner&gt;--&lt;name&gt;\&lt;commit&gt;\&lt;name&gt;\…</c> plus
@@ -173,15 +174,47 @@ public static partial class OnnxModelStore
     /// <summary>
     /// The model folder of an installed version of <paramref name="repo"/> at <paramref name="revision"/>, or null:
     /// the version of that commit, or for a branch or tag the most recently installed version that was installed
-    /// for it (what it pointed to then; <see cref="InstallAsync(string, string, string, Action{OnnxModelStatus}?, Action{string}, CancellationToken)"/>
-    /// moves to its current commit).
+    /// for it (what it pointed to then; <see cref="InstallAsync(string, string, string, Action{OnnxModelStatus}?, Action{string}, CancellationToken, FileSelector?)"/>
+    /// moves to its current commit). With <paramref name="select"/>, only a version that has the files it picks.
     /// </summary>
-    public static string? FindInstalled(string root, string repo, string revision)
+    public static string? FindInstalled(string root, string repo, string revision, FileSelector? select = null)
     {
         string dir = Path.Combine(root, StoreId(repo));
         if (!System.IO.Directory.Exists(dir)) return null;
-        if (CommitId().IsMatch(revision)) return ModelFolder(Path.Combine(dir, revision));
-        return CompleteVersions(dir).Where(d => Revisions(d).Contains(revision)).Select(ModelFolder).FirstOrDefault(f => f is not null);
+        string? Usable(string versionDir) =>
+            ModelFolder(versionDir) is string folder && MissingFiles(versionDir, folder, select).Count == 0 ? folder : null;
+        if (CommitId().IsMatch(revision)) return Usable(Path.Combine(dir, revision));
+        return CompleteVersions(dir).Where(d => Revisions(d).Contains(revision)).Select(Usable).FirstOrDefault(f => f is not null);
+    }
+
+    /// <summary>
+    /// Picks the files of a version to install from all of its files (paths relative to the model folder, with '/'):
+    /// for example only the graphs the runtime opens on this device (<c>OnnxInferenceRuntime.FilesToOpen</c>).
+    /// <c>irodori_onnx.json</c> is always installed.
+    /// </summary>
+    public delegate IEnumerable<string> FileSelector(IReadOnlyList<string> files);
+
+    private static IReadOnlyList<ModelFile> Selected(IReadOnlyList<ModelFile> files, FileSelector? select)
+    {
+        if (select is null) return files;
+        var picked = select(files.Select(f => f.Path).ToList()).ToHashSet(StringComparer.Ordinal);
+        return files.Where(f => picked.Contains(f.Path) || f.Path == "irodori_onnx.json").ToList();
+    }
+
+    /// <summary>
+    /// The files <paramref name="select"/> picks from an installed version's list (<c>.files.json</c>) that its
+    /// model folder does not have. Files only arrive in the folder once checked, so the ones there are complete.
+    /// A version without the list (installed before it was kept) counts as whole.
+    /// </summary>
+    private static List<string> MissingFiles(string versionDir, string folder, FileSelector? select)
+    {
+        if (select is null) return [];
+        Dictionary<string, string>? hashes = null;
+        try { hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(Path.Combine(versionDir, FileList))); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
+        if (hashes is null) return [];
+        var picked = select(hashes.Keys.Order(StringComparer.Ordinal).ToList());
+        return picked.Where(p => !File.Exists(Path.Combine(folder, p.Replace('/', Path.DirectorySeparatorChar)))).ToList();
     }
 
     /// <summary>The branch / tag names a version directory was installed for.</summary>
@@ -238,25 +271,30 @@ public static partial class OnnxModelStore
     /// Make sure the current commit of <paramref name="revision"/> of <paramref name="repo"/> is installed under
     /// <paramref name="root"/> and return its model folder. Already installed: returns at once. Other versions are
     /// removed afterwards (best effort: a folder another process still has open stays until a later run).
+    /// With <paramref name="select"/>, only the files it picks are installed; when a later call picks files the
+    /// installed version does not have (another device, other options), they are added to it.
     /// </summary>
     public static async Task<string> InstallAsync(string root, string repo, string revision,
-        Action<OnnxModelStatus>? report, Action<string> log, CancellationToken cancellationToken)
+        Action<OnnxModelStatus>? report, Action<string> log, CancellationToken cancellationToken, FileSelector? select = null)
     {
         report?.Invoke(new OnnxModelStatus("checking"));
         var version = await FetchVersionAsync(repo, revision, cancellationToken).ConfigureAwait(false);
-        return await InstallAsync(root, version, report, log, cancellationToken, revision).ConfigureAwait(false);
+        return await InstallAsync(root, version, report, log, cancellationToken, revision, select).ConfigureAwait(false);
     }
 
     /// <param name="revision">The branch or tag <paramref name="version"/> was resolved from, recorded for <see cref="FindInstalled"/>.</param>
+    /// <param name="select">The files to install (default: all).</param>
     public static async Task<string> InstallAsync(string root, ModelVersion version, Action<OnnxModelStatus>? report,
-        Action<string> log, CancellationToken cancellationToken, string? revision = null)
+        Action<string> log, CancellationToken cancellationToken, string? revision = null, FileSelector? select = null)
     {
         root = Path.GetFullPath(root);
         string storeDir = Path.Combine(root, StoreId(version.Repo));
         string versionDir = Path.Combine(storeDir, version.Commit);
         string lockPath = Path.Combine(storeDir, ".lock");
         System.IO.Directory.CreateDirectory(storeDir);
-        if (ModelFolder(versionDir) is string ready)
+        var files = Selected(version.Files, select);
+        bool Whole(string folder) => files.All(f => File.Exists(Path.Combine(folder, f.Path.Replace('/', Path.DirectorySeparatorChar))));
+        if (ModelFolder(versionDir) is string ready && Whole(ready))
         {
             // Installed: tidy up only if no other process is changing the store (it tidies up itself when done),
             // rather than waiting for it.
@@ -274,7 +312,7 @@ public static partial class OnnxModelStore
             }
             await using (held)
             {
-                if (ModelFolder(versionDir) is string still)
+                if (ModelFolder(versionDir) is string still && Whole(still))
                 {
                     await RecordRevisionAsync(versionDir, revision, cancellationToken).ConfigureAwait(false);
                     RemoveOtherVersions(root, storeDir, version.Commit);
@@ -287,23 +325,30 @@ public static partial class OnnxModelStore
         await using (await FileLock.AcquireAsync(lockPath,
             () => log("[onnx] another process is installing the ONNX model; waiting ..."), cancellationToken).ConfigureAwait(false))
         {
-            if (ModelFolder(versionDir) is null)
+            var installed = ModelFolder(versionDir);
+            if (installed is null || !Whole(installed))
             {
-                await InstallFilesAsync(root, storeDir, version, report, log, cancellationToken).ConfigureAwait(false);
+                // A version installed with fewer files gets the missing ones added in place: the files there
+                // stay as they are (an engine may have them open).
+                await InstallFilesAsync(root, storeDir, version, files, intoInstalled: installed is not null, report, log,
+                    cancellationToken).ConfigureAwait(false);
                 TryDelete(versionDir + ".download");
             }
             await RecordRevisionAsync(versionDir, revision, cancellationToken).ConfigureAwait(false);
             RemoveOtherVersions(root, storeDir, version.Commit);
         }
-        return ModelFolder(versionDir) ?? throw new InvalidDataException($"ONNX model {version.Repo} {version.ShortCommit} did not install.");
+        return ModelFolder(versionDir) is string done && Whole(done) ? done
+            : throw new InvalidDataException($"ONNX model {version.Repo} {version.ShortCommit} did not install.");
     }
 
-    private static async Task InstallFilesAsync(string root, string storeDir, ModelVersion version,
-        Action<OnnxModelStatus>? report, Action<string> log, CancellationToken cancellationToken)
+    /// <param name="files">The files to have (a subset of the version's).</param>
+    /// <param name="intoInstalled">Add them to the installed version folder instead of building a new one.</param>
+    private static async Task InstallFilesAsync(string root, string storeDir, ModelVersion version, IReadOnlyList<ModelFile> files,
+        bool intoInstalled, Action<OnnxModelStatus>? report, Action<string> log, CancellationToken cancellationToken)
     {
         string versionDir = Path.Combine(storeDir, version.Commit);
         string downloads = versionDir + ".download";
-        string staging = versionDir + ".staging";
+        string staging = intoInstalled ? versionDir : versionDir + ".staging";
         string folder = Path.Combine(staging, version.Folder);
         System.IO.Directory.CreateDirectory(folder);
         // Copies an interrupted run left half done: they would hold their space against the check below.
@@ -328,10 +373,12 @@ public static partial class OnnxModelStore
         await using (legacyHeld)
         {
             var reuse = ReuseSources(root, storeDir, version.Commit);
-            foreach (var f in version.Files)
+            foreach (var f in files)
             {
                 // Moved in by an earlier run once checked; checked again, since it may have been damaged since.
+                // Adding to an installed version: its files were checked when installed and may be open, so they stay.
                 string staged = Local(folder, f);
+                if (File.Exists(staged) && intoInstalled) continue;
                 if (File.Exists(staged))
                 {
                     if (new FileInfo(staged).Length == f.Bytes
@@ -352,8 +399,10 @@ public static partial class OnnxModelStore
             long Left(string path) => File.Exists(path) ? new FileInfo(path).Length : 0;
             long have = missing.Sum(f => Math.Min(f.Bytes, Left(Local(downloads, f)) + Left(Local(downloads, f) + ".partial")));
             EnsureFreeSpace(storeDir, fetch - have + copies.Sum(c => c.File.Bytes));
-            log($"[onnx] installing ONNX model {version.Repo} {version.ShortCommit}: {fetch / 1048576.0:F0} MB to download" +
-                (copies.Count > 0 ? $", {copies.Sum(c => c.File.Bytes) / 1048576.0:F0} MB already here" : ""));
+            long left = version.Bytes - files.Sum(f => f.Bytes);
+            log($"[onnx] {(intoInstalled ? "adding to" : "installing")} ONNX model {version.Repo} {version.ShortCommit}: {fetch / 1048576.0:F0} MB to download" +
+                (copies.Count > 0 ? $", {copies.Sum(c => c.File.Bytes) / 1048576.0:F0} MB already here" : "") +
+                (left > 0 ? $" ({left / 1048576.0:F0} MB of files this device does not use left out)" : ""));
 
             foreach (var (f, from) in copies)
             {
@@ -401,8 +450,14 @@ public static partial class OnnxModelStore
             File.Move(tmp, dst, overwrite: true);
         }
 
+        // The list holds every file of the version, also the ones left out: what a later selection can add.
         File.WriteAllText(Path.Combine(staging, FileList), JsonSerializer.Serialize(
             version.Files.ToDictionary(f => f.Path, f => (f.Sha256 ? "sha256:" : "git:") + f.Hash)));
+        if (intoInstalled)
+        {
+            log($"[onnx] added to ONNX model {version.Repo} {version.ShortCommit}");
+            return;
+        }
         File.WriteAllText(Path.Combine(staging, CompleteMarker), version.Folder + "\n");
         if (System.IO.Directory.Exists(versionDir)) System.IO.Directory.Delete(versionDir, true);
         System.IO.Directory.Move(staging, versionDir);
