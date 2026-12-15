@@ -38,6 +38,24 @@ public sealed class OnnxRuntimeOptions
     /// </summary>
     public bool? DecoderFp16 { get; init; }
 
+    /// <summary>
+    /// Decode with the runtime's own int8 decoder (<see cref="Int8Decoder"/>, on the CPU with AVX2) from
+    /// <c>dacvae_decoder_weights.safetensors</c> when the folder has it, instead of <c>dacvae_decoder.onnx</c>:
+    /// null (default) = on the CPU only, on a CPU with AVX2. On a Core i7-13700H (14 threads) the decoding of
+    /// 51 s of speech took 5.1 to 5.4 s instead of 23.8 to 24.0 s (2026-12-14); the audio differs from the float32
+    /// decoder's by an SNR of about 30 dB.
+    /// </summary>
+    public bool? DecoderInt8 { get; init; }
+
+    /// <summary>
+    /// Use <c>dit_context_int8.onnx</c> and <c>dit_step_kv_int8.onnx</c> when the folder has them: null (default) =
+    /// on the CPU only. Their weights are int8 and each product's input is quantized per call (MatMulInteger):
+    /// on a Core i7-13700H the 4 MeanFlow steps of 53 s of speech took 3.8 to 4.7 s instead of 8.6 s (2026-12-14).
+    /// The speech then differs from the float32 DiT's as another take of the same sentence does. WebGPU has no
+    /// kernel for them. The default also needs <see cref="OnnxInferenceRuntime.CpuIntegerProductsExact"/>.
+    /// </summary>
+    public bool? DitInt8 { get; init; }
+
     /// <summary>Where encoded reference clips are kept across runs (null: memory only).</summary>
     public string? ReferenceCacheDirectory { get; init; } = ReferenceLatentCache.DefaultDirectory;
 
@@ -59,8 +77,9 @@ public sealed class OnnxInferenceRuntime : IDisposable
     private const double LegacyMaxRefSeconds = 30.0;
 
     private readonly object _lock = new();
-    private readonly InferenceSession _text, _dit, _decoder;
-    private readonly InferenceSession? _speaker, _duration, _encoder, _ditContext;
+    private readonly InferenceSession _text, _dit;
+    private readonly InferenceSession? _speaker, _duration, _encoder, _ditContext, _decoder;
+    private readonly Int8Decoder? _int8Decoder;
     private readonly TextTokenizer _tokenizer;
     private readonly TextTokenizer? _captionTokenizer;
     private readonly int _sampleRate, _hop, _latentDim;
@@ -126,7 +145,14 @@ public sealed class OnnxInferenceRuntime : IDisposable
                 [Path.Combine(dir, "dacvae_encoder.onnx"), Path.Combine(dir, "dacvae_encoder.onnx.data")], $"onnx|{encDevice}"));
         // dit_context.onnx + dit_step_kv.onnx project the conditioning K/V once per request; older exports only
         // have dit_step.onnx, which projects them in every layer of every step.
-        if (File.Exists(Path.Combine(dir, "dit_context.onnx")))
+        bool int8 = (options.DitInt8 ?? (options.Device == OnnxDevice.Cpu && CpuIntegerProductsExact))
+            && File.Exists(Path.Combine(dir, "dit_context_int8.onnx")) && File.Exists(Path.Combine(dir, "dit_step_kv_int8.onnx"));
+        if (int8)
+        {
+            _ditContext = Open("dit_context_int8", options.Device);
+            _dit = Open("dit_step_kv_int8", options.Device);
+        }
+        else if (File.Exists(Path.Combine(dir, "dit_context.onnx")))
         {
             _ditContext = Open("dit_context", options.Device);
             _dit = Open("dit_step_kv", options.Device);
@@ -135,12 +161,51 @@ public sealed class OnnxInferenceRuntime : IDisposable
         {
             _dit = Open("dit_step", options.Device);
         }
-        bool fp16 = (options.DecoderFp16 ?? options.Device == OnnxDevice.WebGpu) && File.Exists(Path.Combine(dir, "dacvae_decoder_fp16.onnx"));
-        _decoder = Open(fp16 ? "dacvae_decoder_fp16" : "dacvae_decoder", options.Device);
-        DecoderPrecision = fp16 ? "fp16" : "fp32";
+        DitPrecision = int8 ? "int8" : json["dit_precision"]?.GetValue<string>() ?? "fp32";
+        DecodeChunkFrames = options.Device == OnnxDevice.Cpu ? Codec.DacVaeCodec.CpuDecodeChunkFrames : 100;
+        var decoderWeights = Path.Combine(dir, "dacvae_decoder_weights.safetensors");
+        if ((options.DecoderInt8 ?? options.Device == OnnxDevice.Cpu) && Int8Decoder.Supported && File.Exists(decoderWeights))
+        {
+            using (var st = new SafeTensorsFile(decoderWeights)) _int8Decoder = new Int8Decoder(st.ReadFloat32);
+            // The ONNX sessions' thread limit holds for the decoder too.
+            if (options.CpuThreads is int threads) _int8Decoder.MaxThreads = threads;
+            if (_int8Decoder.HopLength != _hop || _int8Decoder.LatentDim != _latentDim)
+            {
+                throw new InvalidDataException(
+                    $"dacvae_decoder_weights.safetensors (hop {_int8Decoder.HopLength}, latent {_int8Decoder.LatentDim}) does not match irodori_onnx.json (hop {_hop}, latent {_latentDim}).");
+            }
+            DecoderPrecision = "int8";
+        }
+        else
+        {
+            bool fp16 = (options.DecoderFp16 ?? options.Device == OnnxDevice.WebGpu) && File.Exists(Path.Combine(dir, "dacvae_decoder_fp16.onnx"));
+            _decoder = Open(fp16 ? "dacvae_decoder_fp16" : "dacvae_decoder", options.Device);
+            DecoderPrecision = fp16 ? "fp16" : "fp32";
+        }
     }
 
     public static OnnxInferenceRuntime Load(OnnxRuntimeOptions options) => new(options);
+
+    /// <summary>
+    /// Whether ONNX Runtime's int8 products (MatMulInteger of the int8 DiT graphs) are exact on this CPU. Their
+    /// int8 weights use the full range, and on an x86 CPU without AVX-VNNI or AVX512-VNNI ONNX Runtime multiplies
+    /// with vpmaddubsw, whose 16-bit sums of two products saturate: under Intel SDE as Haswell, a test layer's
+    /// output fell to an SNR of 8 dB (39 dB with VNNI, 2026-12-15). There the float32 DiT is the default. ARM64
+    /// sums in 32 bits. On x86 the answer is no when .NET cannot see the CPU's features (<c>DOTNET_EnableHWIntrinsic=0</c>
+    /// and the like turn them off for .NET only, not for ONNX Runtime).
+    /// </summary>
+    public static bool CpuIntegerProductsExact
+    {
+        get
+        {
+            var arch = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture;
+            if (arch is not (System.Runtime.InteropServices.Architecture.X64 or System.Runtime.InteropServices.Architecture.X86)) return true;
+            if (System.Runtime.Intrinsics.X86.AvxVnni.IsSupported) return true;
+            // AVX512-VNNI: CPUID leaf 7 ECX bit 11, usable when the OS keeps the AVX-512 state (Avx512F).
+            return System.Runtime.Intrinsics.X86.X86Base.IsSupported && System.Runtime.Intrinsics.X86.Avx512F.IsSupported
+                && (System.Runtime.Intrinsics.X86.X86Base.CpuId(7, 0).Ecx & (1 << 11)) != 0;
+        }
+    }
 
     /// <summary>WebGPU adapters on this machine (empty when WebGPU is unavailable).</summary>
     public static IReadOnlyList<WebGpuAdapter> ListWebGpuAdapters() => OrtHelpers.ListWebGpuAdapters();
@@ -151,8 +216,11 @@ public sealed class OnnxInferenceRuntime : IDisposable
     /// </summary>
     public static bool HasDiscreteWebGpu() => OrtHelpers.ListWebGpuAdapters().Any(a => a.Discrete);
 
-    /// <summary>"fp16" when <c>dacvae_decoder_fp16.onnx</c> is in use, otherwise "fp32".</summary>
+    /// <summary>"int8" with the runtime's int8 decoder, "fp16" when <c>dacvae_decoder_fp16.onnx</c> is in use, otherwise "fp32".</summary>
     public string DecoderPrecision { get; }
+
+    /// <summary>"int8" when the int8 DiT graphs are in use, otherwise the precision they were exported in.</summary>
+    public string DitPrecision { get; }
 
     /// <summary>Name of the GPU used for the heavy sessions (null on CPU).</summary>
     public string? AdapterDescription { get; }
@@ -527,7 +595,7 @@ public sealed class OnnxInferenceRuntime : IDisposable
     }
 
     /// <summary>Latent frames decoded per pass; see <see cref="Codec.DacVaeCodec.DecodeChunkFrames"/>.</summary>
-    public int DecodeChunkFrames { get; set; } = 100;
+    public int DecodeChunkFrames { get; set; }
 
     /// <summary>Context frames decoded on each side of a chunk and dropped; see <see cref="Codec.DacVaeCodec.DecodeContextFrames"/>.</summary>
     public int DecodeContextFrames { get; set; } = 8;
@@ -554,8 +622,16 @@ public sealed class OnnxInferenceRuntime : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             var piece = new float[(span.To - span.From) * dim];
             Array.Copy(latent, (long)span.From * dim, piece, 0, piece.Length);
-            using var lat = OrtHelpers.Float(piece, new long[] { 1, span.To - span.From, dim });
-            var audio = OrtHelpers.Run(_decoder, new Dictionary<string, OrtValue> { ["latent"] = lat }, "audio")[0].Data;
+            float[] audio;
+            if (_int8Decoder is not null)
+            {
+                audio = _int8Decoder.Decode(piece, span.To - span.From);
+            }
+            else
+            {
+                using var lat = OrtHelpers.Float(piece, new long[] { 1, span.To - span.From, dim });
+                audio = OrtHelpers.Run(_decoder!, new Dictionary<string, OrtValue> { ["latent"] = lat }, "audio")[0].Data;
+            }
             long offset = (long)span.Start * _hop;
             int count = (int)(Math.Min((long)span.End * _hop, total) - offset);
             Array.Copy(audio, (long)(span.Start - span.From) * _hop, output, offset, count);
@@ -572,6 +648,6 @@ public sealed class OnnxInferenceRuntime : IDisposable
         _encoder?.Dispose();
         _dit.Dispose();
         _ditContext?.Dispose();
-        _decoder.Dispose();
+        _decoder?.Dispose();
     }
 }

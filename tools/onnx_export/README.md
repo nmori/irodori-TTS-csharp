@@ -21,7 +21,7 @@ python export_onnx.py --irodori-repo /path/to/Irodori-TTS \
 
 - 対応: v4 系（事前学習テキストエンコーダ = ModernBERT を使うチェックポイント）。通常版・MeanFlow 版の両方
 - `--dit-precision auto`（既定）: MeanFlow 版は fp32（Python と実質一致）、通常版は fp16（40 ステップを高速化）
-- `--only dit_context dit_step_kv ...` で一部だけ書き出し直せます
+- `--only dit_context dit_step_kv ...` で一部だけ書き出し直せます（DiT を選ぶと int8 版も書き出し直します）
 - `--legacy-dit-step` で以前の `dit_step.onnx`（文脈の K/V を毎ステップ計算する 1 ファイル版）も書き出します。
   今のランタイムは `dit_context.onnx` があればそちらを使い、なければ `dit_step.onnx` を使います
 - `dit_step_kv.onnx` は書き出し時に、元の `forward_with_encoded_conditions` と同じ結果になるかを確かめます（`[check]`）
@@ -41,6 +41,7 @@ python export_onnx.py --irodori-repo /path/to/Irodori-TTS \
 | `dit_step_kv.onnx` | DiT の 1 ステップ（速度予測）。文脈の K/V を入力に取る |
 | `dacvae_encoder.onnx` / `dacvae_decoder.onnx` | コーデック |
 | `dacvae_decoder_fp16.onnx` | デコーダーの fp16 版（入出力は float32）。WebGPU で使う。`--no-decoder-fp16` で書き出さない |
+| `dit_context_int8.onnx` / `dit_step_kv_int8.onnx` | DiT の int8 版（重みは出力チャンネルごとのスケールで int8、入力は呼び出しごとに量子化）。CPU で使う（AVX-VNNI / AVX512-VNNI がある CPU のみ。AVX2 だけの CPU では ONNX Runtime の int8 の積が飽和しうるため、実行時は fp32 の DiT を選ぶ）。fp32 から作る（通常版の fp16 の DiT は fp32 で書き出し直してから量子化）。`--no-dit-int8` で書き出さない |
 
 ## WebGPU 対策として行っている書き換え
 
@@ -58,33 +59,19 @@ ONNX Runtime 1.30 + WebGPU EP 0.4.0 では、次の状況でエラーメッセ�
   書き出し時に元の転置畳み込みとの差を `[check]` で表示します
 - デコーダーの Snake 活性化の `sin(...)**2` は `s * s` で書き出す（WGSL の `pow` は負の底で未定義）
 
-## 配布用のパッケージ（package_onnx.py）
+## 配布（publish_onnx_hf.py）
 
-書き出したフォルダを、サーバーが取得する形（分割 ZIP + 一覧の JSON）にまとめます。
+書き出したフォルダを、サーバーが取得する Hugging Face のモデルリポジトリとして公開します（`hf auth login` でログインしておくか、
+`HF_TOKEN` を設定）。
 
 ```bash
-python package_onnx.py --model-dir D:\models\irodori-v4.1-small-mf-onnx --out D:\models\upload \
-    --id irodori-v4.1-small-mf --version 20261012 --base-url https://github.com/nmori/irodori-TTS-csharp/releases/download/onnx-models/
+python publish_onnx_hf.py --model-dir D:\models\irodori-v4.1-small-mf-onnx --repo mikasa0231/Irodori-TTS-v4.1-Small-MF-ONNX
+python publish_onnx_hf.py ... --dry-run   # README.md と LICENSES/ を書くだけ
 ```
 
-- `--out` に `<フォルダ名>-<版>.zip.001`〜（既定 200 MiB ずつ）と `irodori-onnx.json` を作ります。すべて `--base-url` の場所へ置きます
-- サーバーの既定の取得先は、このリポジトリの GitHub Releases のタグ `onnx-models` です（アプリのリリースとは別のタグ。
-  1 ファイル 2 GiB 未満の制限は分割で収まります）。置き方:
-
-  ```bash
-  gh release create onnx-models --title "ONNX models" --notes "irodori-tts-server が取得する ONNX モデル" --latest=false  # 初回だけ
-  gh release upload onnx-models D:/models/upload/*.zip.0*                  # 新しい版の分割ファイル
-  gh release upload onnx-models D:/models/upload/irodori-onnx.json --clobber  # 一覧は同じ名前で上書き
-  ```
-
-- ZIP の中は `<フォルダ名>/` にモデル一式、`<フォルダ名>/LICENSES/` に README.txt（元のモデル・ライセンス・倫理上の注意）と
-  `licenses/` のライセンス本文（MIT: Aratako, SB Intuitions / Apache-2.0: Meta の DACVAE）
-- ZIP の分割はバイト単位なので、つなげれば普通の ZIP です（`copy /b a.zip.001 + a.zip.002 ... a.zip`、または 7-Zip で `.001` を開く）
-- 同じフォルダからは同じバイト列になります（項目の順番と日時を固定）。分割ファイルをつないだときのハッシュと CRC は作成時に確かめます
-- `irodori-onnx.json` が `--out` にあれば、同じ `--id` で同じ `min_server_version` の項目だけを置き換えます。一覧は毎回同じ URL に上書きしてください
-  （版を変えた分割ファイルは別名になるので、古い版を使っている途中の取得を壊しません）
-- `--min-server-version`（既定 `0.2.0`）: その版より古いサーバーは、この項目を取得しません。
-  0.2.0 からの書き出し（`dit_context` + `dit_step_kv`）は 0.1.0 のサーバーでは読めないため 0.2.0 です
-- 一覧に同じ `--id` で `min_server_version` の古い項目があれば残し（`--drop-older` で消す）、古い順に並べます。
-  0.2.0 以降のサーバーは自分が読める最新の版を選び、0.1.0 のサーバーは同じ ID の先頭の項目を使うので、
-  新旧どちらのサーバーにも読める版が届きます。残した項目の分割ファイルは消さないでください
+- フォルダに `README.md`（モデルカード: 中身、元のモデル、ライセンス、倫理上の制限）と `LICENSES/`（`licenses/` のライセンス本文と
+  一覧）を書き、フォルダ全体を 1 つのコミットとしてアップロードします。フォルダにないファイルは同じコミットでリポジトリから消します
+- サーバー（`OnnxModelStore`）は `main` をコミットに解決して、そのコミットのファイルを取得します。ファイルごとに Hub の示す
+  ハッシュを確かめ、手元の版と同じファイルは複写するので、更新では変わったファイルだけが届きます
+- ライセンス: MIT（Aratako: Irodori-TTS と Semantic-DACVAE、SB Intuitions: modernbert-ja-310m）と Apache-2.0（Meta: DACVAE）。
+  再配布の条件（ライセンス本文と著作権表示を添える、Apache-2.0 の部分は変更点を示す）は、`LICENSES/` とモデルカードで満たします

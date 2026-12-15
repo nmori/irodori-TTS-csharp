@@ -12,6 +12,7 @@ namespace IrodoriTts.Codec;
 public sealed class DacVaeCodec : IDisposable
 {
     private readonly DacVaeModel _model;
+    private Int8Decoder? _int8;
 
     public int SampleRate => _model.Config.SampleRate;
     public int HopLength => _model.Config.HopLength;
@@ -26,6 +27,7 @@ public sealed class DacVaeCodec : IDisposable
         Device = device;
         DType = dtype;
         NormalizeDb = normalizeDb;
+        DecodeChunkFrames = device.type == DeviceType.CPU ? CpuDecodeChunkFrames : 100;
     }
 
     /// <summary>
@@ -106,11 +108,19 @@ public sealed class DacVaeCodec : IDisposable
     }
 
     /// <summary>
-    /// Latent frames decoded per pass (default 100 = 4 s). The decoder's 48 kHz activations grow with the
-    /// length; decoding a long utterance in one pass overflowed 6 GB of VRAM at ~10 s and ran ~10x slower.
-    /// A non-positive value decodes in one pass.
+    /// Latent frames decoded per pass: 100 (4 s) on a GPU, <see cref="CpuDecodeChunkFrames"/> on the CPU. The
+    /// decoder's 48 kHz activations grow with the length; decoding a long utterance in one pass overflowed 6 GB of
+    /// VRAM at ~10 s and ran ~10x slower. A non-positive value decodes in one pass.
     /// </summary>
-    public int DecodeChunkFrames { get; set; } = 100;
+    public int DecodeChunkFrames { get; set; }
+
+    /// <summary>
+    /// Latent frames decoded per pass on the CPU (250 = 10 s). Each pass also decodes
+    /// <see cref="DecodeContextFrames"/> on each side, 16% more work at 100 frames: on a Core i7-13700H one pass
+    /// instead of passes of 100 took the decoding of 53 s of speech (sentences of 3 to 11 s) from 33.8 to 30.2 s
+    /// (2026-12-14). A pass of 10 s keeps the activations under about 1 GB.
+    /// </summary>
+    public const int CpuDecodeChunkFrames = 250;
 
     /// <summary>
     /// Latent frames of context decoded on each side of a chunk and then dropped. The decoder is purely
@@ -118,6 +128,45 @@ public sealed class DacVaeCodec : IDisposable
     /// fp32 noise floor, ~5e-4 against a 0.43 peak; on WebGPU 8 gives the same bits as 12, 6 does not).
     /// </summary>
     public int DecodeContextFrames { get; set; } = 8;
+
+    /// <summary>Whether decoding runs the int8 decoder (<see cref="UseInt8Decoder"/>).</summary>
+    public bool Int8 => _int8 is not null;
+
+    /// <summary>
+    /// Decode with int8 convolutions on the CPU (<see cref="Int8Decoder"/>): on a Core i7-13700H the decoding of
+    /// 53 s of speech took 5.8 to 6.0 s instead of 23.9 to 24.0 s, at an SNR of about 32 dB against the float32
+    /// decoder (2026-12-14). Needs AVX2 (or AVX-VNNI) and a float32 codec on the CPU; returns false (and changes nothing)
+    /// when this CPU lacks both. Encoding is unchanged.
+    /// </summary>
+    public bool UseInt8Decoder()
+    {
+        if (Device.type != DeviceType.CPU || DType != ScalarType.Float32)
+        {
+            throw new InvalidOperationException("The int8 decoder runs on the CPU from a float32 codec.");
+        }
+        if (!Int8Conv1d.Accelerated) return false;
+        _int8 ??= Int8Decoder.FromModel(_model);
+        return true;
+    }
+
+    /// <summary>One decoder pass: (B, T, D) latents → (B, 1, T * hop) audio (on <see cref="Device"/>, float32 with int8).</summary>
+    private Tensor DecodePass(Tensor latent)
+    {
+        if (_int8 is null)
+        {
+            var z = latent.transpose(1, 2).contiguous().to(Device).to(DType);
+            return _model.Decode(z);
+        }
+        long batch = latent.shape[0];
+        int frames = (int)latent.shape[1];
+        var lat = latent.to(ScalarType.Float32).cpu().contiguous();
+        var audio = new float[batch][];
+        for (long b = 0; b < batch; b++)
+        {
+            audio[b] = _int8.Decode(lat[b].data<float>().ToArray(), frames);
+        }
+        return torch.tensor(audio.SelectMany(a => a).ToArray(), new long[] { batch, 1, (long)frames * HopLength });
+    }
 
     /// <summary>(B, T, D) latents → (B, 1, samples) float32 audio on the CPU.</summary>
     /// <param name="cancellationToken">Checked before each decoder pass.</param>
@@ -132,8 +181,7 @@ public sealed class DacVaeCodec : IDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
             using var scope = torch.NewDisposeScope();
-            var z = latent.transpose(1, 2).contiguous().to(Device).to(DType);
-            return _model.Decode(z).to(ScalarType.Float32).cpu().MoveToOuterDisposeScope();
+            return DecodePass(latent).to(ScalarType.Float32).cpu().MoveToOuterDisposeScope();
         }
 
         int hop = HopLength;
@@ -147,8 +195,7 @@ public sealed class DacVaeCodec : IDisposable
             long end = Math.Min(frames, start + chunk);
             long from = Math.Max(0, start - context);
             long to = Math.Min(frames, end + context);
-            var z = latent[TensorIndex.Colon, TensorIndex.Slice(from, to)].transpose(1, 2).contiguous().to(Device).to(DType);
-            var audio = _model.Decode(z);
+            var audio = DecodePass(latent[TensorIndex.Colon, TensorIndex.Slice(from, to)]);
             var keep = audio[TensorIndex.Ellipsis, TensorIndex.Slice((start - from) * hop, (end - from) * hop)];
             output[TensorIndex.Ellipsis, TensorIndex.Slice(start * hop, end * hop)] = keep.to(ScalarType.Float32).cpu();
         }
@@ -175,8 +222,7 @@ public sealed class DacVaeCodec : IDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
             using var scope = torch.NewDisposeScope();
-            var z = latent[TensorIndex.Colon, TensorIndex.Slice(span.From, span.To)].transpose(1, 2).contiguous().to(Device).to(DType);
-            var audio = _model.Decode(z)[0, 0].to(ScalarType.Float32).cpu();
+            var audio = DecodePass(latent[TensorIndex.Colon, TensorIndex.Slice(span.From, span.To)])[0, 0].to(ScalarType.Float32).cpu();
             long offset = (long)span.Start * hop;
             int count = (int)(Math.Min((long)span.End * hop, total) - offset);
             var piece = audio[TensorIndex.Slice((span.Start - span.From) * (long)hop, (span.Start - span.From) * (long)hop + count)].data<float>().ToArray();
@@ -210,8 +256,8 @@ public sealed class DacVaeCodec : IDisposable
         _model.parameters().Sum(p => p.NumberOfElements * p.ElementSize) + _model.buffers().Sum(b => b.NumberOfElements * b.ElementSize);
 
     /// <summary>Whether this codec runs on <paramref name="device"/> in <paramref name="dtype"/>.</summary>
-    public bool Matches(Device device, ScalarType dtype) =>
-        Device.type == device.type && Device.index == device.index && DType == dtype;
+    public bool Matches(Device device, ScalarType dtype, bool int8 = false) =>
+        Device.type == device.type && Device.index == device.index && DType == dtype && Int8 == int8;
 
     public void Dispose()
     {

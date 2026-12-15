@@ -25,6 +25,20 @@ internal static class FileLock
         }
     }
 
+    /// <summary>The lock if no other process holds it, else null (without waiting).</summary>
+    public static FileStream? TryAcquire(string path)
+    {
+        var options = OperatingSystem.IsWindows() ? FileOptions.DeleteOnClose : FileOptions.None;
+        try
+        {
+            return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, options);
+        }
+        catch (IOException ex) when (IsHeldByAnother(ex, path))
+        {
+            return null;
+        }
+    }
+
     /// <summary>
     /// Only "another process has it open" is waited for; any other failure (missing folder, full disk ...) is thrown.
     /// Windows reports ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION. Elsewhere a lock conflict is a plain

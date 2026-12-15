@@ -96,6 +96,9 @@ public sealed class Snake1d : nn.Module<Tensor, Tensor>
         return y.reshape(shape);
     }
 
+    /// <summary>alpha, one float per channel.</summary>
+    internal float[] AlphaCpu() => alpha.detach().to(ScalarType.Float32).cpu().contiguous().data<float>().ToArray();
+
     /// <summary>Drop the cached 1/alpha (call after reloading parameters).</summary>
     public void ResetCache()
     {
@@ -149,6 +152,16 @@ public abstract class NormConvBase : nn.Module<Tensor, Tensor>
         }
         return _folded;
     }
+
+    /// <summary>The effective weight as float32 on the CPU, in the tensor's layout, and its shape.</summary>
+    internal float[] WeightCpu(out long[] shape)
+    {
+        var w = EffectiveWeight();
+        shape = w.shape;
+        return w.detach().to(ScalarType.Float32).cpu().contiguous().data<float>().ToArray();
+    }
+
+    internal float[] BiasCpu() => bias!.detach().to(ScalarType.Float32).cpu().contiguous().data<float>().ToArray();
 
     /// <summary>Drop the cached folded weight (call after reloading parameters).</summary>
     public void ResetCache()
@@ -429,6 +442,7 @@ public sealed class DacVaeModel : nn.Module
 
     /// <summary>(B, 1, T) waveform → (B, D_latent, T/hop) posterior mean.</summary>
     public Tensor EncodeMean(Tensor wav) => quantizer.Mean(encoder.forward(PadToHop(wav)));
+
 
     /// <summary>(B, D_latent, T) latent → (B, 1, T*hop) waveform.</summary>
     public Tensor Decode(Tensor latent) => decoder.forward(quantizer.OutProj(latent));

@@ -1,7 +1,7 @@
-using System.IO.Compression;
-using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -23,36 +23,48 @@ public sealed record OnnxModelStatus(
 }
 
 /// <summary>
-/// Downloads and keeps the ONNX model folder that <c>tools/onnx_export/package_onnx.py</c> publishes:
-/// a manifest (<c>irodori-onnx.json</c>) listing, per model, a Deflate ZIP cut into parts with the SHA-256 of
-/// each part and of the whole ZIP.
+/// Downloads and keeps an ONNX model folder (<c>tools/onnx_export/export_onnx.py</c> output) published as a Hugging
+/// Face model repository (<c>tools/onnx_export/publish_onnx_hf.py</c>).
 /// <para>
-/// Layout under the store root: <c>&lt;id&gt;\&lt;version&gt;\&lt;folder&gt;\…</c> plus <c>&lt;id&gt;\&lt;version&gt;\.complete</c>,
-/// written last. While installing, the parts are appended to <c>&lt;id&gt;\&lt;version&gt;.download\model.zip</c>
-/// (an interrupted run resumes from its length) and unpacked into <c>&lt;version&gt;.staging</c> before the
-/// rename. Only one process installs at a time.
+/// A version is a commit of the repository: the branch (or tag) is resolved to its commit, and every file is
+/// fetched from that commit and checked against the hash the Hub lists for it (SHA-256 of large files, the git
+/// blob id of the others). A file that an installed version already has with the same hash is copied from it
+/// rather than downloaded, so an update fetches only the files that changed.
+/// </para>
+/// <para>
+/// Layout under the store root: <c>&lt;owner&gt;--&lt;name&gt;\&lt;commit&gt;\&lt;name&gt;\…</c> plus
+/// <c>&lt;commit&gt;\.complete</c> (written last), <c>&lt;commit&gt;\.files.json</c> (the hashes) and
+/// <c>&lt;commit&gt;\.revisions</c> (the branch / tag names it was installed for, one a line). While
+/// installing, files arrive in <c>&lt;commit&gt;.download</c> (an interrupted run resumes them) and are moved into
+/// <c>&lt;commit&gt;.staging</c> once checked, which is renamed at the end. Installing and removing versions
+/// happen under the store's <c>.lock</c>, so only one process changes the store at a time.
 /// </para>
 /// </summary>
 public static partial class OnnxModelStore
 {
-    public const string DefaultManifestUrl = "https://github.com/nmori/irodori-TTS-csharp/releases/download/onnx-models/irodori-onnx.json";
-    public const string DefaultModelId = "irodori-v4.1-small-mf";
-    public const int ManifestFormatVersion = 1;
+    public const string DefaultRepo = "mikasa0231/Irodori-TTS-v4.1-Small-MF-ONNX";
+    public const string DefaultRevision = "main";
     private const string CompleteMarker = ".complete";
+    private const string FileList = ".files.json";
+    private const string RevisionList = ".revisions";
 
-    /// <summary>Version compared with a model's <c>min_server_version</c>.</summary>
-    public static Version ServerVersion { get; } = typeof(OnnxModelStore).Assembly.GetName().Version ?? new Version(0, 0);
+    /// <summary>The store folder of the ZIP-based installs (GitHub release, before 2026-12-15): reused, then removed.</summary>
+    private const string LegacyStoreId = "irodori-v4.1-small-mf";
 
-    // After ServerVersion: static initializers run in source order.
+    /// <summary>The Hub's address (<c>HF_ENDPOINT</c>, as huggingface_hub). Tests point it at a local server.</summary>
+    internal static string Endpoint { get; set; } =
+        (Environment.GetEnvironmentVariable("HF_ENDPOINT") is { Length: > 0 } e ? e : "https://huggingface.co").TrimEnd('/');
+
+    /// <summary>Wait before retrying a download (attempt 1, 2, ...). Tests set it to zero.</summary>
+    internal static Func<int, TimeSpan>? RetryDelay { get; set; }
+
     private static readonly HttpClient Http = CreateHttpClient();
-
-    /// <summary>Wait before retrying a part (attempt 1, 2, 3). Tests set it to zero.</summary>
-    internal static Func<int, TimeSpan> RetryDelay { get; set; } = attempt => TimeSpan.FromSeconds(2 * attempt);
 
     private static HttpClient CreateHttpClient()
     {
         var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
-        http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("irodori-tts-csharp", ServerVersion.ToString()));
+        var version = typeof(OnnxModelStore).Assembly.GetName().Version ?? new Version(0, 0);
+        http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("irodori-tts-csharp", version.ToString()));
         return http;
     }
 
@@ -77,81 +89,139 @@ public static partial class OnnxModelStore
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
     private static partial Regex SafeName();
 
-    /// <summary>One model of the manifest.</summary>
-    public sealed record ModelEntry(
-        string Id, string Version, string Folder, Version MinServerVersion, long UnpackedBytes,
-        long ZipBytes, string ZipSha256, IReadOnlyList<(string Url, long Bytes, string Sha256)> Parts);
+    [GeneratedRegex(@"^[0-9a-f]{40}$")]
+    private static partial Regex CommitId();
+
+    /// <summary>One file of a version: its path in the repository (with '/'), size and the hash to check.</summary>
+    public sealed record ModelFile(string Path, long Bytes, string Hash, bool Sha256);
+
+    /// <summary>A version of a model repository: its commit and files.</summary>
+    public sealed record ModelVersion(string Repo, string Commit, IReadOnlyList<ModelFile> Files)
+    {
+        /// <summary>The model folder's name: the repository's name.</summary>
+        public string Folder => Repo[(Repo.IndexOf('/') + 1)..];
+
+        public long Bytes => Files.Sum(f => f.Bytes);
+
+        public string ShortCommit => Commit[..12];
+    }
+
+    /// <summary>The store folder of <paramref name="repo"/> (<c>owner--name</c>), checked to be a plain name.</summary>
+    public static string StoreId(string repo)
+    {
+        var parts = repo.Split('/');
+        if (parts.Length != 2 || !parts.All(p => SafeName().IsMatch(p)))
+        {
+            throw new ArgumentException($"Expected a Hugging Face repository as owner/name, got '{repo}'.");
+        }
+        return parts[0] + "--" + parts[1];
+    }
 
     /// <summary>
-    /// Parse a manifest and pick <paramref name="id"/>. A manifest may list several versions of one id for servers
-    /// of different ages: the newest version this server can read (<c>min_server_version</c>) is chosen; when none
-    /// qualifies, the newest one is returned and <see cref="InstallAsync(string, ModelEntry, Action{OnnxModelStatus}?, Action{string}, CancellationToken)"/>
-    /// refuses it. Servers before 0.2.0 take the first entry of the id, so older versions go first.
-    /// Names used as paths are checked to be plain names.
+    /// Parse the Hub's answer to <c>/api/models/&lt;repo&gt;/revision/&lt;rev&gt;?blobs=true</c>. The repository's own
+    /// <c>.gitattributes</c> is left out. Paths are checked to stay inside the model folder.
     /// </summary>
-    public static ModelEntry ParseManifest(string json, string id) => ParseManifest(json, id, ServerVersion);
-
-    internal static ModelEntry ParseManifest(string json, string id, Version serverVersion)
+    internal static ModelVersion ParseRevision(string repo, string json)
     {
-        var root = JsonNode.Parse(json)?.AsObject() ?? throw new InvalidDataException("The model manifest is empty.");
-        int format = root["format_version"]?.GetValue<int>() ?? 0;
-        if (format != ManifestFormatVersion)
+        StoreId(repo);
+        var root = JsonNode.Parse(json)?.AsObject() ?? throw new InvalidDataException("The Hub's answer is empty.");
+        string commit = root["sha"]?.GetValue<string>() ?? throw new InvalidDataException("The Hub's answer has no commit.");
+        if (!CommitId().IsMatch(commit)) throw new InvalidDataException($"The Hub's answer has an odd commit id '{commit}'.");
+        var files = new List<ModelFile>();
+        foreach (var s in root["siblings"]?.AsArray().OfType<JsonObject>() ?? [])
         {
-            throw new NotSupportedException($"The model manifest has format_version {format}; this server reads {ManifestFormatVersion}. Update the server.");
-        }
-        var entries = (root["models"]?.AsArray().OfType<JsonObject>() ?? [])
-            .Where(x => x["id"]?.GetValue<string>() == id)
-            .Select(ParseEntry)
-            .ToList();
-        if (entries.Count == 0) throw new InvalidDataException($"The model manifest has no model '{id}'.");
-        // Versions are YYYYMMDD[...] names: ordinal order is release order.
-        var newestFirst = entries.OrderByDescending(e => e.Version, StringComparer.Ordinal).ToList();
-        return newestFirst.FirstOrDefault(e => e.MinServerVersion <= serverVersion) ?? newestFirst[0];
-    }
-
-    private static ModelEntry ParseEntry(JsonObject m)
-    {
-        string Name(string key)
-        {
-            string v = m[key]?.GetValue<string>() ?? throw new InvalidDataException($"The model manifest entry has no '{key}'.");
-            return SafeName().IsMatch(v) ? v : throw new InvalidDataException($"The model manifest has an unsafe {key}: '{v}'.");
-        }
-        var zip = m["zip"]?.AsObject() ?? throw new InvalidDataException("The model manifest entry has no 'zip'.");
-        var parts = (m["parts"]?.AsArray() ?? throw new InvalidDataException("The model manifest entry has no 'parts'."))
-            .OfType<JsonObject>()
-            .Select(p => (p["url"]!.GetValue<string>(), p["bytes"]!.GetValue<long>(), p["sha256"]!.GetValue<string>()))
-            .ToList();
-        var entry = new ModelEntry(
-            Name("id"), Name("version"), Name("folder"),
-            Version.Parse(m["min_server_version"]?.GetValue<string>() ?? "0.0"),
-            m["unpacked_bytes"]?.GetValue<long>() ?? 0,
-            zip["bytes"]!.GetValue<long>(), zip["sha256"]!.GetValue<string>(), parts);
-        if (parts.Count == 0 || parts.Sum(p => p.Item2) != entry.ZipBytes)
-        {
-            throw new InvalidDataException("The model manifest's parts do not add up to the ZIP size.");
-        }
-        foreach (var (url, _, _) in parts)
-        {
-            if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || (u.Scheme != Uri.UriSchemeHttps && u.Scheme != Uri.UriSchemeHttp))
+            string path = s["rfilename"]?.GetValue<string>() ?? throw new InvalidDataException("A file of the model has no name.");
+            if (path == ".gitattributes") continue;
+            if (!path.Split('/').All(p => SafeName().IsMatch(p)))
             {
-                throw new InvalidDataException($"The model manifest has a part URL that is not http(s): {url}");
+                throw new InvalidDataException($"The model has a file with an unsafe path: '{path}'.");
             }
+            long size = s["size"]?.GetValue<long>() ?? throw new InvalidDataException($"The Hub lists no size for {path}.");
+            var file = s["lfs"]?["sha256"]?.GetValue<string>() is string sha256
+                ? new ModelFile(path, size, sha256.ToLowerInvariant(), Sha256: true)
+                : new ModelFile(path, size, (s["blobId"]?.GetValue<string>()
+                    ?? throw new InvalidDataException($"The Hub lists no hash for {path}.")).ToLowerInvariant(), Sha256: false);
+            files.Add(file);
         }
-        return entry;
+        if (!files.Any(f => f.Path == "irodori_onnx.json"))
+        {
+            throw new InvalidDataException($"{repo} at {commit[..12]} is not an ONNX model folder (no irodori_onnx.json).");
+        }
+        return new ModelVersion(repo, commit, files);
     }
 
-    /// <summary>The newest completely installed version of <paramref name="id"/>: the model folder, or null.</summary>
-    public static string? FindInstalled(string root, string id)
+    /// <summary>Resolve <paramref name="revision"/> (a branch, tag or commit) of <paramref name="repo"/> and list its files.</summary>
+    public static async Task<ModelVersion> FetchVersionAsync(string repo, string revision, CancellationToken cancellationToken)
     {
-        string dir = Path.Combine(root, id);
-        if (!System.IO.Directory.Exists(dir)) return null;
-        foreach (var version in System.IO.Directory.GetDirectories(dir).OrderByDescending(Path.GetFileName, StringComparer.Ordinal))
+        StoreId(repo);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            $"{Endpoint}/api/models/{repo}/revision/{Uri.EscapeDataString(revision)}?blobs=true");
+        if (Environment.GetEnvironmentVariable("HF_TOKEN") is { Length: > 0 } token)
         {
-            if (Path.GetFileName(version).Contains('.')) continue;  // .download / .staging
-            if (ModelFolder(version) is string folder) return folder;
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         }
-        return null;
+        using var response = await Http.SendAsync(request, timeout.Token).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new HttpRequestException($"The Hub did not list {repo} at {revision}: {(int)response.StatusCode} {response.ReasonPhrase}", null, response.StatusCode);
+        }
+        return ParseRevision(repo, await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false));
     }
+
+    /// <summary>
+    /// The model folder of an installed version of <paramref name="repo"/> at <paramref name="revision"/>, or null:
+    /// the version of that commit, or for a branch or tag the most recently installed version that was installed
+    /// for it (what it pointed to then; <see cref="InstallAsync(string, string, string, Action{OnnxModelStatus}?, Action{string}, CancellationToken)"/>
+    /// moves to its current commit).
+    /// </summary>
+    public static string? FindInstalled(string root, string repo, string revision)
+    {
+        string dir = Path.Combine(root, StoreId(repo));
+        if (!System.IO.Directory.Exists(dir)) return null;
+        if (CommitId().IsMatch(revision)) return ModelFolder(Path.Combine(dir, revision));
+        return CompleteVersions(dir).Where(d => Revisions(d).Contains(revision)).Select(ModelFolder).FirstOrDefault(f => f is not null);
+    }
+
+    /// <summary>The branch / tag names a version directory was installed for.</summary>
+    private static HashSet<string> Revisions(string versionDir)
+    {
+        try
+        {
+            return File.ReadAllLines(Path.Combine(versionDir, RevisionList)).Select(l => l.Trim()).Where(l => l.Length > 0).ToHashSet(StringComparer.Ordinal);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new(StringComparer.Ordinal);
+        }
+    }
+
+    /// <summary>
+    /// Add <paramref name="revision"/> to the names <paramref name="versionDir"/> was installed for. Also done
+    /// without the store's lock (an installed version while another process installs), so the list has a lock of
+    /// its own, held only for the read and the write, and is replaced whole (readers never see half of it).
+    /// </summary>
+    private static async Task RecordRevisionAsync(string versionDir, string? revision, CancellationToken cancellationToken)
+    {
+        if (revision is null || CommitId().IsMatch(revision) || Revisions(versionDir).Contains(revision)) return;
+        await using var held = await FileLock.AcquireAsync(
+            Path.Combine(Path.GetDirectoryName(versionDir)!, ".revisions.lock"), null, cancellationToken).ConfigureAwait(false);
+        var names = Revisions(versionDir);
+        if (!names.Add(revision)) return;
+        string list = Path.Combine(versionDir, RevisionList);
+        File.WriteAllLines(list + ".tmp", names.Order(StringComparer.Ordinal));
+        File.Move(list + ".tmp", list, overwrite: true);
+    }
+
+    /// <summary>Version folders with the .complete marker, the most recently completed first.</summary>
+    private static IEnumerable<string> CompleteVersions(string storeDir) =>
+        System.IO.Directory.GetDirectories(storeDir)
+            .Where(d => !Path.GetFileName(d).Contains('.'))  // .download / .staging
+            .Select(d => (Dir: d, Marker: new FileInfo(Path.Combine(d, CompleteMarker))))
+            .Where(x => x.Marker.Exists)
+            .OrderByDescending(x => x.Marker.LastWriteTimeUtc)
+            .Select(x => x.Dir);
 
     /// <summary>The model folder of a version directory that has the .complete marker, or null.</summary>
     private static string? ModelFolder(string versionDir)
@@ -164,84 +234,244 @@ public static partial class OnnxModelStore
         return File.Exists(Path.Combine(path, "irodori_onnx.json")) ? path : null;
     }
 
-    /// <summary>Read the manifest at <paramref name="manifestUrl"/> and pick <paramref name="id"/>.</summary>
-    public static async Task<ModelEntry> FetchManifestAsync(string manifestUrl, string id, CancellationToken cancellationToken)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        string json = await Http.GetStringAsync(manifestUrl, timeout.Token).ConfigureAwait(false);
-        return ParseManifest(json, id);
-    }
-
     /// <summary>
-    /// Make sure the manifest's current version of <paramref name="id"/> is installed under <paramref name="root"/>
-    /// and return its model folder. Already installed: returns at once. Older versions are removed afterwards
-    /// (best effort: a folder another process still has open stays until a later run).
+    /// Make sure the current commit of <paramref name="revision"/> of <paramref name="repo"/> is installed under
+    /// <paramref name="root"/> and return its model folder. Already installed: returns at once. Other versions are
+    /// removed afterwards (best effort: a folder another process still has open stays until a later run).
     /// </summary>
-    public static async Task<string> InstallAsync(
-        string root, string id, string manifestUrl, Action<OnnxModelStatus>? report, Action<string> log, CancellationToken cancellationToken)
+    public static async Task<string> InstallAsync(string root, string repo, string revision,
+        Action<OnnxModelStatus>? report, Action<string> log, CancellationToken cancellationToken)
     {
         report?.Invoke(new OnnxModelStatus("checking"));
-        var entry = await FetchManifestAsync(manifestUrl, id, cancellationToken).ConfigureAwait(false);
-        return await InstallAsync(root, entry, report, log, cancellationToken).ConfigureAwait(false);
+        var version = await FetchVersionAsync(repo, revision, cancellationToken).ConfigureAwait(false);
+        return await InstallAsync(root, version, report, log, cancellationToken, revision).ConfigureAwait(false);
     }
 
-    public static async Task<string> InstallAsync(
-        string root, ModelEntry entry, Action<OnnxModelStatus>? report, Action<string> log, CancellationToken cancellationToken)
+    /// <param name="revision">The branch or tag <paramref name="version"/> was resolved from, recorded for <see cref="FindInstalled"/>.</param>
+    public static async Task<string> InstallAsync(string root, ModelVersion version, Action<OnnxModelStatus>? report,
+        Action<string> log, CancellationToken cancellationToken, string? revision = null)
     {
-        if (entry.MinServerVersion > ServerVersion)
-        {
-            throw new NotSupportedException($"ONNX model {entry.Id} {entry.Version} needs server {entry.MinServerVersion} or later (this is {ServerVersion}).");
-        }
-        string idDir = Path.Combine(Path.GetFullPath(root), entry.Id);
-        string versionDir = Path.Combine(idDir, entry.Version);
+        root = Path.GetFullPath(root);
+        string storeDir = Path.Combine(root, StoreId(version.Repo));
+        string versionDir = Path.Combine(storeDir, version.Commit);
+        string lockPath = Path.Combine(storeDir, ".lock");
+        System.IO.Directory.CreateDirectory(storeDir);
         if (ModelFolder(versionDir) is string ready)
         {
-            RemoveOtherVersions(idDir, entry.Version);
-            return ready;
+            // Installed: tidy up only if no other process is changing the store (it tidies up itself when done),
+            // rather than waiting for it.
+            var held = FileLock.TryAcquire(lockPath);
+            if (held is null)
+            {
+                // Still record the branch or tag, for FindInstalled when the Hub cannot be reached later. Best
+                // effort: the other process may be removing this version (it installs another one).
+                try { await RecordRevisionAsync(versionDir, revision, cancellationToken).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    log($"[onnx] could not record {revision} for {version.ShortCommit}: {ex.Message}");
+                }
+                return ready;
+            }
+            await using (held)
+            {
+                if (ModelFolder(versionDir) is string still)
+                {
+                    await RecordRevisionAsync(versionDir, revision, cancellationToken).ConfigureAwait(false);
+                    RemoveOtherVersions(root, storeDir, version.Commit);
+                    return still;
+                }
+            }
+            // Removed by a process that installed another version in the meantime: install this one again.
         }
 
-        string downloads = versionDir + ".download";
-        System.IO.Directory.CreateDirectory(downloads);
-        await using (var lockFile = await AcquireLockAsync(Path.Combine(downloads, ".lock"), log, cancellationToken).ConfigureAwait(false))
+        await using (await FileLock.AcquireAsync(lockPath,
+            () => log("[onnx] another process is installing the ONNX model; waiting ..."), cancellationToken).ConfigureAwait(false))
         {
             if (ModelFolder(versionDir) is null)
             {
-                string zipPath = Path.Combine(downloads, "model.zip");
-                EnsureFreeSpace(idDir, entry, File.Exists(zipPath) ? new FileInfo(zipPath).Length : 0);
-                log($"[onnx] downloading ONNX model {entry.Id} {entry.Version} ({entry.ZipBytes / 1048576.0:F0} MB) to {versionDir}");
-                await DownloadZipAsync(zipPath, entry, report, log, cancellationToken).ConfigureAwait(false);
-
-                report?.Invoke(new OnnxModelStatus("extracting", entry.Version, entry.ZipBytes, entry.ZipBytes));
-                log("[onnx] unpacking ...");
-                string staging = versionDir + ".staging";
-                if (System.IO.Directory.Exists(staging)) System.IO.Directory.Delete(staging, true);
-                await Task.Run(() => ZipFile.ExtractToDirectory(zipPath, staging), cancellationToken).ConfigureAwait(false);
-                if (!File.Exists(Path.Combine(staging, entry.Folder, "irodori_onnx.json")))
-                {
-                    System.IO.Directory.Delete(staging, true);
-                    throw new InvalidDataException($"The ONNX model ZIP has no {entry.Folder}/irodori_onnx.json.");
-                }
-                File.WriteAllText(Path.Combine(staging, CompleteMarker), entry.Folder + "\n");
-                if (System.IO.Directory.Exists(versionDir)) System.IO.Directory.Delete(versionDir, true);
-                System.IO.Directory.Move(staging, versionDir);
-                log($"[onnx] installed ONNX model {entry.Id} {entry.Version}");
+                await InstallFilesAsync(root, storeDir, version, report, log, cancellationToken).ConfigureAwait(false);
+                TryDelete(versionDir + ".download");
             }
+            await RecordRevisionAsync(versionDir, revision, cancellationToken).ConfigureAwait(false);
+            RemoveOtherVersions(root, storeDir, version.Commit);
         }
-        // The ZIP is no longer needed (~3 GB).
-        try { System.IO.Directory.Delete(downloads, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-        RemoveOtherVersions(idDir, entry.Version);
-        return ModelFolder(versionDir) ?? throw new InvalidDataException($"ONNX model {entry.Id} {entry.Version} did not install.");
+        return ModelFolder(versionDir) ?? throw new InvalidDataException($"ONNX model {version.Repo} {version.ShortCommit} did not install.");
     }
 
-    /// <summary>
-    /// Fail early when the drive cannot hold the rest of the ZIP and the unpacked folder at once
-    /// (the ZIP is deleted only after unpacking).
-    /// </summary>
-    internal static void EnsureFreeSpace(string directory, ModelEntry entry, long haveZipBytes, long? available = null)
+    private static async Task InstallFilesAsync(string root, string storeDir, ModelVersion version,
+        Action<OnnxModelStatus>? report, Action<string> log, CancellationToken cancellationToken)
+    {
+        string versionDir = Path.Combine(storeDir, version.Commit);
+        string downloads = versionDir + ".download";
+        string staging = versionDir + ".staging";
+        string folder = Path.Combine(staging, version.Folder);
+        System.IO.Directory.CreateDirectory(folder);
+        // Copies an interrupted run left half done: they would hold their space against the check below.
+        foreach (var copy in System.IO.Directory.EnumerateFiles(staging, "*.copy", SearchOption.AllDirectories))
+        {
+            try { File.Delete(copy); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+        string Local(string baseDir, ModelFile f) => Path.Combine(baseDir, f.Path.Replace('/', Path.DirectorySeparatorChar));
+
+        // What is still missing, and which of it an installed version (or the old ZIP install) already has. The
+        // old ZIP install is shared by the stores of every repo, each under its own lock: its lock is held from
+        // looking into it until the copies are done, so that another store's install cannot remove it meanwhile.
+        var missing = new List<ModelFile>();
+        var copies = new List<(ModelFile File, string From)>();
+        long fetch;
+        FileStream? legacyHeld = null;
+        if (System.IO.Directory.Exists(Path.Combine(root, LegacyStoreId)))
+        {
+            legacyHeld = await FileLock.AcquireAsync(LegacyLockPath(root),
+                () => log("[onnx] another process is using the old ONNX model install; waiting ..."), cancellationToken).ConfigureAwait(false);
+        }
+        await using (legacyHeld)
+        {
+            var reuse = ReuseSources(root, storeDir, version.Commit);
+            foreach (var f in version.Files)
+            {
+                // Moved in by an earlier run once checked; checked again, since it may have been damaged since.
+                string staged = Local(folder, f);
+                if (File.Exists(staged))
+                {
+                    if (new FileInfo(staged).Length == f.Bytes
+                        && await HashAsync(staged, f.Sha256, cancellationToken).ConfigureAwait(false) == f.Hash) continue;
+                    log($"[onnx] {f.Path} from the interrupted install does not match; fetching it again");
+                    File.Delete(staged);
+                }
+                string? from = null;
+                foreach (var source in reuse)
+                {
+                    if (await source.MatchAsync(f, cancellationToken).ConfigureAwait(false) is string path) { from = path; break; }
+                }
+                if (from is null) missing.Add(f);
+                else copies.Add((f, from));
+            }
+            fetch = missing.Sum(f => f.Bytes);
+            // Bytes an interrupted run left: partial downloads, and finished ones that were not checked and moved yet.
+            long Left(string path) => File.Exists(path) ? new FileInfo(path).Length : 0;
+            long have = missing.Sum(f => Math.Min(f.Bytes, Left(Local(downloads, f)) + Left(Local(downloads, f) + ".partial")));
+            EnsureFreeSpace(storeDir, fetch - have + copies.Sum(c => c.File.Bytes));
+            log($"[onnx] installing ONNX model {version.Repo} {version.ShortCommit}: {fetch / 1048576.0:F0} MB to download" +
+                (copies.Count > 0 ? $", {copies.Sum(c => c.File.Bytes) / 1048576.0:F0} MB already here" : ""));
+
+            foreach (var (f, from) in copies)
+            {
+                string dst = Local(folder, f);
+                System.IO.Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+                await Task.Run(() => File.Copy(from, dst + ".copy", overwrite: true), cancellationToken).ConfigureAwait(false);
+                File.Move(dst + ".copy", dst, overwrite: true);
+            }
+        }
+
+        long done = 0, lastLogged = -1;
+        void Progress(long bytes)
+        {
+            report?.Invoke(new OnnxModelStatus("downloading", version.ShortCommit, bytes, fetch));
+            long step = fetch == 0 ? 10 : bytes * 10 / fetch;
+            if (step != lastLogged)
+            {
+                lastLogged = step;
+                log($"[onnx] {(fetch == 0 ? 100 : bytes * 100 / fetch)}% ({bytes / 1048576} / {fetch / 1048576} MB)");
+            }
+        }
+        foreach (var f in missing)
+        {
+            string tmp = Local(downloads, f);
+            System.IO.Directory.CreateDirectory(Path.GetDirectoryName(tmp)!);
+            string url = $"{Endpoint}/{version.Repo}/resolve/{version.Commit}/{f.Path}";
+            for (int attempt = 1; ; attempt++)
+            {
+                long before = done;
+                await HuggingFaceHub.DownloadToAsync(url, tmp, new SyncProgress(p => Progress(before + p.Downloaded)), cancellationToken,
+                    retryDelay: RetryDelay).ConfigureAwait(false);
+                report?.Invoke(new OnnxModelStatus("verifying", version.ShortCommit, before + f.Bytes, fetch));
+                if (new FileInfo(tmp).Length == f.Bytes && await HashAsync(tmp, f.Sha256, cancellationToken).ConfigureAwait(false) == f.Hash)
+                {
+                    break;
+                }
+                File.Delete(tmp);
+                if (attempt >= 2) throw new InvalidDataException($"{f.Path} of {version.Repo} {version.ShortCommit} does not match the hash the Hub lists.");
+                log($"[onnx] {f.Path} did not match its hash; fetching it again");
+            }
+            done += f.Bytes;
+            Progress(done);
+            string dst = Local(folder, f);
+            System.IO.Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+            File.Move(tmp, dst, overwrite: true);
+        }
+
+        File.WriteAllText(Path.Combine(staging, FileList), JsonSerializer.Serialize(
+            version.Files.ToDictionary(f => f.Path, f => (f.Sha256 ? "sha256:" : "git:") + f.Hash)));
+        File.WriteAllText(Path.Combine(staging, CompleteMarker), version.Folder + "\n");
+        if (System.IO.Directory.Exists(versionDir)) System.IO.Directory.Delete(versionDir, true);
+        System.IO.Directory.Move(staging, versionDir);
+        log($"[onnx] installed ONNX model {version.Repo} {version.ShortCommit}");
+    }
+
+    /// <summary>Reports on the calling thread (Progress&lt;T&gt; would post to the thread pool, out of order).</summary>
+    private sealed class SyncProgress(Action<(long Downloaded, long? Total)> report) : IProgress<(long Downloaded, long? Total)>
+    {
+        public void Report((long Downloaded, long? Total) value) => report(value);
+    }
+
+    /// <summary>An installed model folder whose files can be copied into a new version.</summary>
+    private sealed class ReuseSource(string folder, Dictionary<string, string>? hashes)
+    {
+        /// <summary>The path of <paramref name="file"/> here when it has the same size and hash, else null.</summary>
+        public async Task<string?> MatchAsync(ModelFile file, CancellationToken cancellationToken)
+        {
+            string path = Path.Combine(folder, file.Path.Replace('/', Path.DirectorySeparatorChar));
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length != file.Bytes) return null;
+            string want = (file.Sha256 ? "sha256:" : "git:") + file.Hash;
+            // The hashes recorded at install rule out the files that differ without reading them; the ones left
+            // are hashed (about 1 GB a second), so that a file damaged since is downloaded rather than copied on.
+            // The old ZIP installs kept no hashes.
+            if (hashes is not null && !(hashes.TryGetValue(file.Path, out var h) && h == want)) return null;
+            return await HashAsync(path, file.Sha256, cancellationToken).ConfigureAwait(false) == file.Hash ? path : null;
+        }
+    }
+
+    private static List<ReuseSource> ReuseSources(string root, string storeDir, string commit)
+    {
+        var sources = new List<ReuseSource>();
+        foreach (var dir in CompleteVersions(storeDir).Where(d => Path.GetFileName(d) != commit))
+        {
+            if (ModelFolder(dir) is not string folder) continue;
+            Dictionary<string, string>? hashes = null;
+            try { hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(Path.Combine(dir, FileList))); }
+            catch (Exception ex) when (ex is IOException or JsonException) { }
+            if (hashes is not null) sources.Add(new ReuseSource(folder, hashes));
+        }
+        string legacy = Path.Combine(root, LegacyStoreId);
+        if (System.IO.Directory.Exists(legacy))
+        {
+            foreach (var dir in CompleteVersions(legacy))
+            {
+                if (ModelFolder(dir) is string folder) sources.Add(new ReuseSource(folder, null));
+            }
+        }
+        return sources;
+    }
+
+    /// <summary>SHA-256 of the file, or its git blob id (SHA-1 of <c>"blob &lt;size&gt;\0"</c> and the bytes), in lower-case hex.</summary>
+    internal static async Task<string> HashAsync(string path, bool sha256, CancellationToken cancellationToken)
+    {
+        await using var s = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
+        using var hash = IncrementalHash.CreateHash(sha256 ? HashAlgorithmName.SHA256 : HashAlgorithmName.SHA1);
+        if (!sha256) hash.AppendData(Encoding.ASCII.GetBytes($"blob {s.Length}\0"));
+        var buffer = new byte[1 << 20];
+        int read;
+        while ((read = await s.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0) hash.AppendData(buffer, 0, read);
+        return Convert.ToHexStringLower(hash.GetHashAndReset());
+    }
+
+    /// <summary>Fail early when the drive cannot hold what is still to be written (plus 64 MB).</summary>
+    internal static void EnsureFreeSpace(string directory, long bytes, long? available = null)
     {
         System.IO.Directory.CreateDirectory(directory);
-        long need = Math.Max(0, entry.ZipBytes - haveZipBytes) + entry.UnpackedBytes + 64L * 1048576;
+        long need = Math.Max(0, bytes) + 64L * 1048576;
         long free = available ?? new DriveInfo(Path.GetPathRoot(Path.GetFullPath(directory))!).AvailableFreeSpace;
         if (free < need)
         {
@@ -250,182 +480,30 @@ public static partial class OnnxModelStore
         }
     }
 
-    /// <summary>
-    /// Append the parts to <paramref name="zipPath"/> in order, resuming from its length, checking each part's
-    /// SHA-256 as it completes and the whole ZIP at the end. A bad part is cut off and fetched again.
-    /// </summary>
-    private static async Task DownloadZipAsync(string zipPath, ModelEntry entry, Action<OnnxModelStatus>? report,
-        Action<string> log, CancellationToken cancellationToken)
+    /// <summary>Remove the other versions of this store and the old ZIP-based store (best effort).</summary>
+    private static void RemoveOtherVersions(string root, string storeDir, string keep)
     {
-        long lastLogged = -1;
-        void Progress(long done)
-        {
-            report?.Invoke(new OnnxModelStatus("downloading", entry.Version, done, entry.ZipBytes));
-            long step = done * 10 / entry.ZipBytes;
-            if (step != lastLogged)
-            {
-                lastLogged = step;
-                log($"[onnx] {done * 100 / entry.ZipBytes}% ({done / 1048576} / {entry.ZipBytes / 1048576} MB)");
-            }
-        }
-
-        for (int round = 1; ; round++)
-        {
-            long have = File.Exists(zipPath) ? new FileInfo(zipPath).Length : 0;
-            if (have > entry.ZipBytes)
-            {
-                File.Delete(zipPath);
-                have = 0;
-            }
-            long start = 0;
-            foreach (var (url, bytes, sha256) in entry.Parts)
-            {
-                long end = start + bytes;
-                if (have < end)
-                {
-                    await DownloadPartAsync(zipPath, start, url, bytes, sha256, Progress, cancellationToken).ConfigureAwait(false);
-                    have = end;
-                }
-                start = end;
-            }
-            report?.Invoke(new OnnxModelStatus("verifying", entry.Version, entry.ZipBytes, entry.ZipBytes));
-            if (await Sha256Async(zipPath, 0, entry.ZipBytes, cancellationToken).ConfigureAwait(false) == entry.ZipSha256.ToLowerInvariant())
-            {
-                return;
-            }
-            // A part finished in an earlier run (not re-checked on resume) is bad: cut the file there and fetch again.
-            long cut = 0;
-            foreach (var (_, bytes, sha256) in entry.Parts)
-            {
-                if (await Sha256Async(zipPath, cut, bytes, cancellationToken).ConfigureAwait(false) != sha256.ToLowerInvariant()) break;
-                cut += bytes;
-            }
-            if (round >= 2)
-            {
-                File.Delete(zipPath);
-                throw new InvalidDataException("The downloaded ONNX model ZIP does not match its SHA-256.");
-            }
-            log($"[onnx] a downloaded part did not match its SHA-256; fetching again from {cut / 1048576} MB");
-            using (var f = new FileStream(zipPath, FileMode.Open, FileAccess.Write)) f.SetLength(cut);
-        }
-    }
-
-    /// <summary>Fetch one part into <paramref name="zipPath"/> at <paramref name="start"/>, resuming what is already there.</summary>
-    private static async Task DownloadPartAsync(string zipPath, long start, string url, long bytes, string sha256,
-        Action<long> progress, CancellationToken cancellationToken)
-    {
-        for (int attempt = 1; ; attempt++)
-        {
-            try
-            {
-                long have = Math.Clamp((File.Exists(zipPath) ? new FileInfo(zipPath).Length : 0) - start, 0, bytes);
-                using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                await using (var file = new FileStream(zipPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1 << 20, useAsync: true))
-                {
-                    // Hash the part's bytes from an earlier run, then append from there.
-                    file.Position = start;
-                    var buffer = new byte[1 << 20];
-                    for (long left = have; left > 0;)
-                    {
-                        int read = await file.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, left)), cancellationToken).ConfigureAwait(false);
-                        if (read == 0) break;
-                        sha.AppendData(buffer, 0, read);
-                        left -= read;
-                    }
-                    file.SetLength(start + have);
-                    file.Position = start + have;
-                    if (have < bytes)
-                    {
-                        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                        if (have > 0) request.Headers.Range = new RangeHeaderValue(have, null);
-                        using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-                        if (!response.IsSuccessStatusCode)
-                        {
-                            throw new HttpRequestException($"Failed to download {url}: {(int)response.StatusCode} {response.ReasonPhrase}");
-                        }
-                        await using var src = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-                        if (have > 0 && response.StatusCode != HttpStatusCode.PartialContent)
-                        {
-                            // No range support: the body starts at 0, so skip what we have.
-                            for (long skip = have; skip > 0;)
-                            {
-                                int read = await src.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, skip)), cancellationToken).ConfigureAwait(false);
-                                if (read == 0) throw new IOException($"{url}: the response ended early.");
-                                skip -= read;
-                            }
-                        }
-                        long done = have;
-                        int n;
-                        while (done < bytes && (n = await src.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, bytes - done)), cancellationToken).ConfigureAwait(false)) > 0)
-                        {
-                            await file.WriteAsync(buffer.AsMemory(0, n), cancellationToken).ConfigureAwait(false);
-                            sha.AppendData(buffer, 0, n);
-                            done += n;
-                            progress(start + done);
-                        }
-                        if (done != bytes) throw new IOException($"{url}: got {done} bytes, expected {bytes}.");
-                    }
-                    await file.FlushAsync(cancellationToken).ConfigureAwait(false);
-                }
-                if (Convert.ToHexStringLower(sha.GetHashAndReset()) != sha256.ToLowerInvariant())
-                {
-                    using (var f = new FileStream(zipPath, FileMode.Open, FileAccess.Write)) f.SetLength(start);
-                    throw new InvalidDataException($"{url}: SHA-256 does not match the manifest.");
-                }
-                progress(start + bytes);
-                return;
-            }
-            catch (Exception ex) when (attempt < 4 && ex is HttpRequestException or IOException or InvalidDataException
-                                       && !cancellationToken.IsCancellationRequested)
-            {
-                // Dropped connection: resume from what is on disk (a bad part was cut back to its start).
-                await Task.Delay(RetryDelay(attempt), cancellationToken).ConfigureAwait(false);
-            }
-        }
-    }
-
-    private static async Task<string> Sha256Async(string path, long offset, long length, CancellationToken cancellationToken)
-    {
-        await using var s = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
-        s.Position = offset;
-        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[1 << 20];
-        for (long left = length; left > 0;)
-        {
-            int read = await s.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, left)), cancellationToken).ConfigureAwait(false);
-            if (read == 0) break;
-            sha.AppendData(buffer, 0, read);
-            left -= read;
-        }
-        return Convert.ToHexStringLower(sha.GetHashAndReset());
-    }
-
-    private static void RemoveOtherVersions(string idDir, string keep)
-    {
-        foreach (var dir in System.IO.Directory.GetDirectories(idDir))
+        foreach (var dir in System.IO.Directory.GetDirectories(storeDir))
         {
             string name = Path.GetFileName(dir);
             if (name == keep || name.StartsWith(keep + ".", StringComparison.Ordinal)) continue;
-            // Another process may be installing a different version right now.
-            if (File.Exists(Path.Combine(dir, ".lock"))) continue;
-            try { System.IO.Directory.Delete(dir, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            TryDelete(dir);
+        }
+        string legacy = Path.Combine(root, LegacyStoreId);
+        if (System.IO.Directory.Exists(legacy))
+        {
+            // Not while another store's install is copying from it (it removes it itself afterwards).
+            using var held = FileLock.TryAcquire(LegacyLockPath(root));
+            // Its installer held .lock in a version's .download folder while installing.
+            if (held is not null && !System.IO.Directory.EnumerateFiles(legacy, ".lock", SearchOption.AllDirectories).Any()) TryDelete(legacy);
         }
     }
 
-    private static async Task<FileStream> AcquireLockAsync(string path, Action<string> log, CancellationToken cancellationToken)
+    /// <summary>The lock on the old ZIP install, next to it (its own folder is removed when it is done with).</summary>
+    private static string LegacyLockPath(string root) => Path.Combine(root, LegacyStoreId + ".lock");
+
+    private static void TryDelete(string dir)
     {
-        bool told = false;
-        while (true)
-        {
-            try
-            {
-                return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
-            }
-            catch (IOException)
-            {
-                if (!told) { log("[onnx] another process is installing the ONNX model; waiting ..."); told = true; }
-                await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
-            }
-        }
+        try { System.IO.Directory.Delete(dir, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 }

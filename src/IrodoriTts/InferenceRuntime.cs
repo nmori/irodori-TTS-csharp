@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using IrodoriTts.Audio;
 using IrodoriTts.Codec;
 using IrodoriTts.IO;
@@ -26,11 +27,16 @@ public sealed class RuntimeOptions
     /// <summary>
     /// "fp32", "tf32" or "bf16" (tf32 / bf16 require CUDA). tf32 keeps the fp32 weights and lets cuBLAS multiply
     /// fp32 matrices in TF32 (a process-wide setting): RF sampling about a quarter faster, audio almost the same.
-    /// bf16 is faster still but the sampling can drift to a different rendition of the sentence.
+    /// bf16 is faster still but the sampling can drift to a different rendition of the sentence. "int8" (the CPU
+    /// only) loads float32 weights and has the diffusion blocks' linear layers multiply in int8
+    /// (<see cref="Linear.UseCpuInt8(bool)"/>); on a CPU without AVX2 it is fp32.
     /// </summary>
     public string ModelPrecision { get; init; } = "fp32";
     public string CodecDevice { get; init; } = "cpu";
-    /// <summary>"fp32" or "bf16" (bf16 requires CUDA). The codec's convolutions use TF32 on the GPU either way (cuDNN default).</summary>
+    /// <summary>
+    /// "fp32", "bf16" (requires CUDA) or "int8" (the CPU only: <see cref="DacVaeCodec.UseInt8Decoder"/>, fp32 on a CPU
+    /// without AVX2). The codec's convolutions use TF32 on the GPU either way (cuDNN default).
+    /// </summary>
     public string CodecPrecision { get; init; } = "fp32";
     /// <summary>Where encoded reference clips are kept across runs (null: memory only).</summary>
     public string? ReferenceCacheDirectory { get; init; } = ReferenceLatentCache.DefaultDirectory;
@@ -42,10 +48,14 @@ public sealed class RuntimeOptions
     public DacVaeCodec? SharedCodec { get; init; }
 
     /// <summary>The shared codec when it fits, else the codec loaded from <see cref="CodecWeights"/>.</summary>
-    internal DacVaeCodec LoadCodec(Device codecDevice, ScalarType codecDType) =>
-        SharedCodec is { } shared && shared.Matches(codecDevice, codecDType)
-            ? shared.Share()
-            : DacVaeCodec.Load(CodecWeights, codecDevice, codecDType);
+    internal DacVaeCodec LoadCodec(Device codecDevice, ScalarType codecDType)
+    {
+        bool int8 = InferenceRuntime.IsInt8(CodecPrecision) && Int8Conv1d.Accelerated;
+        if (SharedCodec is { } shared && shared.Matches(codecDevice, codecDType, int8)) return shared.Share();
+        var codec = DacVaeCodec.Load(CodecWeights, codecDevice, codecDType);
+        if (int8) codec.UseInt8Decoder();
+        return codec;
+    }
 }
 
 /// <summary>
@@ -103,23 +113,48 @@ public sealed class InferenceRuntime : IDisposable
             case "bf16":
                 if (device.type != DeviceType.CUDA) throw new ArgumentException("precision='bf16' currently requires a CUDA device.");
                 return ScalarType.BFloat16;
+            case "int8":
+                if (device.type != DeviceType.CPU) throw new ArgumentException("precision='int8' runs on the CPU only.");
+                return ScalarType.Float32;
             default:
-                throw new ArgumentException($"Unsupported precision {precision}. Expected fp32, tf32 or bf16.");
+                throw new ArgumentException($"Unsupported precision {precision}. Expected fp32, tf32, bf16 or int8.");
         }
     }
 
     /// <summary>
-    /// Codec precision: fp32 or bf16. tf32 is refused: the codec's convolutions already use TF32 on the GPU
-    /// (cuDNN default), so it would mean the same as fp32.
+    /// Codec precision: fp32, bf16 or int8 (the CPU only; its weights stay float32 for the encoder). tf32 is refused:
+    /// the codec's convolutions already use TF32 on the GPU (cuDNN default), so it would mean the same as fp32.
     /// </summary>
     public static ScalarType ResolveCodecDType(string precision, Device device)
     {
+        if (IsInt8(precision))
+        {
+            if (device.type != DeviceType.CPU) throw new ArgumentException("codec_precision='int8' runs on the CPU only.");
+            return ScalarType.Float32;
+        }
         if (IsTf32(precision))
         {
             throw new ArgumentException("codec_precision='tf32' is not needed: the codec's convolutions already use TF32 on the GPU. Use fp32 or bf16.");
         }
         return ResolveDType(precision, device);
     }
+
+    internal static bool IsInt8(string precision) => precision.Trim().Equals("int8", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The linear layers of the diffusion blocks that run every sampling step over the target frames (the
+    /// attention's query, key, value, gate and output projections and the MLP); <see cref="Linear.UseCpuInt8(bool)"/>
+    /// takes them for model precision int8. The condition projections, run once per sentence, stay float32.
+    /// </summary>
+    internal static readonly Regex Int8Layers = new(@"^blocks\.\d+\.(attention\.(wq|wk|wv|gate|wo)|mlp\.w[123])$", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Of <see cref="Int8Layers"/>, those whose input gets two planes: the MLP's down projection, whose input (the
+    /// SwiGLU product) has a few large values per frame. On v5-Small-MF this brought the log-mel difference from
+    /// fp32 from 1.41 to 1.05 dB for about 0.4 s more over 52 s of audio; two planes everywhere gave 1.02 dB (the
+    /// rest is the weights' rounding) at 3.5 s more.
+    /// </summary>
+    internal static readonly Regex Int8TwoPlaneLayers = new(@"^blocks\.\d+\.mlp\.w2$", RegexOptions.CultureInvariant);
 
     private static bool IsTf32(string precision) => precision.Trim().Equals("tf32", StringComparison.OrdinalIgnoreCase);
 
@@ -195,6 +230,7 @@ public sealed class InferenceRuntime : IDisposable
         }
         model.eval();
         model.to(modelDevice);
+        if (IsInt8(options.ModelPrecision)) Linear.UseCpuInt8(model, Int8Layers, Int8TwoPlaneLayers);
 
         var tokenizerDir = options.TokenizerDirectory ?? ResolveTokenizerDirectory(options.Checkpoint)
             ?? throw new FileNotFoundException(

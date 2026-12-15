@@ -88,8 +88,9 @@ internal sealed class TtsBackend(
             if (flag("onnx-auto") || (discrete && !cuda && !LibTorchRuntime.HasNvidiaDriver))
             {
                 var device = discrete ? OnnxDevice.WebGpu : OnnxDevice.Cpu;
-                string id = option("onnx-model") ?? OnnxModelStore.DefaultModelId;
-                if (OnnxModelStore.FindInstalled(store, id) is string installed)
+                string repo = option("onnx-repo") ?? Environment.GetEnvironmentVariable("IRODORI_ONNX_REPO") ?? OnnxModelStore.DefaultRepo;
+                string revision = option("onnx-revision") ?? Environment.GetEnvironmentVariable("IRODORI_ONNX_REVISION") ?? OnnxModelStore.DefaultRevision;
+                if (OnnxModelStore.FindInstalled(store, repo, revision) is string installed)
                 {
                     onnxDir = installed;
                     backend = "onnx";
@@ -98,9 +99,7 @@ internal sealed class TtsBackend(
                 }
                 if (!flag("no-onnx-download"))
                 {
-                    onnxAuto = new OnnxAutoPlan(store, id,
-                        option("onnx-manifest-url") ?? Environment.GetEnvironmentVariable("IRODORI_ONNX_MANIFEST_URL") ?? OnnxModelStore.DefaultManifestUrl,
-                        device);
+                    onnxAuto = new OnnxAutoPlan(store, repo, revision, device);
                 }
             }
         }
@@ -163,13 +162,13 @@ internal sealed class TtsBackend(
             hfCheckpoint = "Aratako/Irodori-TTS-v4.1-Small-MF";
             log("[backend] no GPU: using the MeanFlow checkpoint (4 steps). Pass --hf-checkpoint to override.");
         }
-        string precision = option("model-precision") ?? "fp32";
+        string precision = option("model-precision") ?? DefaultPrecision(modelDevice);
         if (precision.Equals("auto", StringComparison.OrdinalIgnoreCase))
         {
-            precision = modelDevice.StartsWith("cuda", StringComparison.OrdinalIgnoreCase) ? "bf16" : "fp32";
+            precision = modelDevice.StartsWith("cuda", StringComparison.OrdinalIgnoreCase) ? "bf16" : DefaultPrecision(modelDevice);
         }
         precision = FitPrecisionToDevice(precision, modelDevice, log);
-        string codecPrecision = option("codec-precision") ?? "fp32";
+        string codecPrecision = option("codec-precision") ?? DefaultPrecision(codecDevice);
         // A precision the device cannot run fails now, not after the model download.
         InferenceRuntime.ResolveDType(precision, TorchSharp.torch.device(modelDevice));
         InferenceRuntime.ResolveCodecDType(codecPrecision, TorchSharp.torch.device(codecDevice));
@@ -203,6 +202,12 @@ internal sealed class TtsBackend(
             CodecPrecision = plan.CodecPrecision,
             SharedCodec = sharedCodec,
         };
+        bool modelInt8 = plan.Precision.Trim().Equals("int8", StringComparison.OrdinalIgnoreCase);
+        if (modelInt8 && !IrodoriTts.Model.Linear.CpuInt8Supported) log("[backend] model int8 needs AVX2, which this CPU lacks; the model runs in fp32");
+        if (modelInt8 || plan.CodecPrecision.Trim().Equals("int8", StringComparison.OrdinalIgnoreCase))
+        {
+            log($"[backend] int8 kernel: {IrodoriTts.Codec.Int8Decoder.KernelDescription}");
+        }
         if (IrodoriTts.V5.InferenceRuntimeV5.IsV5Checkpoint(plan.Checkpoint))
         {
             var v5 = IrodoriTts.V5.InferenceRuntimeV5.Load(runtimeOptions);
@@ -227,22 +232,47 @@ internal sealed class TtsBackend(
             Codec = runtime.Codec,
         };
 
-        string Shared(IrodoriTts.Codec.DacVaeCodec codec) => ReferenceEquals(codec, sharedCodec) ? ", shared" : "";
+        string Shared(IrodoriTts.Codec.DacVaeCodec codec)
+        {
+            bool wantInt8 = plan.CodecPrecision.Trim().Equals("int8", StringComparison.OrdinalIgnoreCase);
+            if (wantInt8 && !codec.Int8) log("[backend] codec int8 needs AVX2, which this CPU lacks; the codec decodes in fp32");
+            return (codec.Int8 ? ", int8 decoder" : "") + (ReferenceEquals(codec, sharedCodec) ? ", shared" : "");
+        }
     }
 
     /// <summary>
-    /// tf32 / bf16 run only on CUDA. A launcher that asks for one as a speed preference (a host app's
-    /// "quality" setting) cannot know whether this PC ends up on CUDA: the CUDA build of LibTorch may not be
-    /// downloaded yet, or the user chose the CPU. Rather than refuse to start, such a request falls back to fp32
-    /// on the CPU, with a line in the log. An unknown name is left as is, so it still fails with its message.
+    /// The model's and the codec's precision when none is given: int8 on the CPU (when it has AVX2), fp32 on CUDA.
+    /// On v4.1-Small-MF on the CPU, int8 synthesized 8 sentences in 16.8 to 16.9 s instead of 49.9 to 52.2 s, with
+    /// a log-mel difference from fp32 of 1.19 dB (ONNX's int8 DiT, the default there: 1.27 dB) and the same peak
+    /// memory (i7-13700H, 2026-12-15).
+    /// </summary>
+    internal static string DefaultPrecision(string device) => DefaultPrecision(device, IrodoriTts.Model.Linear.CpuInt8Supported);
+
+    internal static string DefaultPrecision(string device, bool cpuInt8Supported) =>
+        device.StartsWith("cuda", StringComparison.OrdinalIgnoreCase) || !cpuInt8Supported ? "fp32" : "int8";
+
+    /// <summary>
+    /// tf32 / bf16 run only on CUDA, int8 only on the CPU. A launcher that asks for one as a speed preference (a
+    /// host app's "quality" setting) cannot know where this PC ends up: the CUDA build of LibTorch may not be
+    /// downloaded yet, or the user chose the CPU. Rather than refuse to start, such a request falls back to fp32,
+    /// with a line in the log. An unknown name is left as is, so it still fails with its message.
     /// </summary>
     internal static string FitPrecisionToDevice(string precision, string modelDevice, Action<string> log)
     {
         bool cudaOnly = precision.Trim().Equals("tf32", StringComparison.OrdinalIgnoreCase)
             || precision.Trim().Equals("bf16", StringComparison.OrdinalIgnoreCase);
-        if (!cudaOnly || modelDevice.StartsWith("cuda", StringComparison.OrdinalIgnoreCase)) return precision;
-        log($"[backend] precision {precision.Trim()} needs CUDA; using fp32 on {modelDevice}");
-        return "fp32";
+        bool cuda = modelDevice.StartsWith("cuda", StringComparison.OrdinalIgnoreCase);
+        if (cudaOnly && !cuda)
+        {
+            log($"[backend] precision {precision.Trim()} needs CUDA; using fp32 on {modelDevice}");
+            return "fp32";
+        }
+        if (cuda && precision.Trim().Equals("int8", StringComparison.OrdinalIgnoreCase))
+        {
+            log($"[backend] precision int8 runs on the CPU only; using fp32 on {modelDevice}");
+            return "fp32";
+        }
+        return precision;
     }
 
     /// <summary>Load an ONNX model folder (also used to switch to a freshly downloaded one).</summary>
@@ -257,8 +287,14 @@ internal sealed class TtsBackend(
             EncoderDevice = flag("onnx-encoders-on-cpu") ? OnnxDevice.Cpu : null,
             WebGpuPowerPreference = option("webgpu-power") ?? "high-performance",
             DecoderFp16 = flag("onnx-decoder-fp32") ? false : null,
+            DecoderInt8 = flag("onnx-decoder-fp32") ? false : null,
+            DitInt8 = flag("onnx-dit-float") ? false : null,
         });
-        string desc = $"onnx ({device}{(onnx.AdapterDescription is string ad ? ": " + ad : "")}, decoder {onnx.DecoderPrecision})";
+        if (device == OnnxDevice.Cpu && !flag("onnx-dit-float") && !OnnxInferenceRuntime.CpuIntegerProductsExact)
+        {
+            log("[backend] the int8 DiT needs AVX-VNNI or AVX512-VNNI (ONNX Runtime's AVX2 int8 sums saturate); the DiT runs in fp32");
+        }
+        string desc = $"onnx ({device}{(onnx.AdapterDescription is string ad ? ": " + ad : "")}, DiT {onnx.DitPrecision}, decoder {onnx.DecoderPrecision})";
         log($"[load] {desc} done in {loadWatch.Elapsed.TotalSeconds:F1} s: {onnxDir}");
         return new TtsBackend(onnx.Synthesize, onnx, desc, onnx.ModelConfig.IsMeanFlow, supportsSpeakerEmbedding: true)
         {
@@ -303,4 +339,4 @@ internal sealed record TorchLoadPlan(string Checkpoint, string CodecWeights, str
         GpuMemory.EstimateWeightBytes(Checkpoint, InferenceRuntime.ResolveDType(precision ?? Precision, TorchSharp.torch.device(ModelDevice)));
 }
 
-internal sealed record OnnxAutoPlan(string Root, string ModelId, string ManifestUrl, OnnxDevice Device);
+internal sealed record OnnxAutoPlan(string Root, string Repo, string Revision, OnnxDevice Device);

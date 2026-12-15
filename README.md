@@ -207,7 +207,7 @@ GPU（CUDA）では、速さと「fp32 の音声からどれだけ離れるか�
 
 | 指定 | 重み | 行列積 | 使いどころ |
 | --- | --- | --- | --- |
-| `fp32`（既定） | fp32 | fp32 | Python 版と同じ音声が必要なとき |
+| `fp32`（CUDA での既定） | fp32 | fp32 | Python 版と同じ音声が必要なとき |
 | `tf32` | fp32 | TF32（cuBLAS） | 音声をほとんど変えずに速くしたいとき |
 | `bf16` | bf16 | bf16 | VRAM が少ないとき、さらに速くしたいとき |
 
@@ -249,8 +249,9 @@ VRAM が 6〜8 GB の GPU では `--model-precision bf16` を推奨します。
 | 合計 | 約 3.1 秒 | 約 1.2 秒 |
 | うちデコード | 約 0.9 秒 | 約 0.9 秒 |
 
-- 波形へのデコードは 4 秒（100 フレーム）ずつ、前後に 12 フレームを重ねて行います（`DacVaeCodec.DecodeChunkFrames` /
-  `DecodeContextFrames`）。一度にデコードすると、6 GB の GPU では 10 秒を超えたあたりで VRAM があふれ、約 10 倍遅くなっていました
+- 波形へのデコードは GPU では 4 秒（100 フレーム）ずつ、CPU では 10 秒（250 フレーム）ずつ、前後に 8 フレームを重ねて行います
+  （`DacVaeCodec.DecodeChunkFrames` / `DecodeContextFrames`。CPU は重ねる分の計算を減らすため長くしています。
+  i7-13700H で 53 秒分の文のデコードが 8〜9% 速くなりました）。一度にデコードすると、6 GB の GPU では 10 秒を超えたあたりで VRAM があふれ、約 10 倍遅くなっていました
   （17.5 秒の音声で 5〜6 秒）。区切ってデコードした結果は、一度にデコードした場合と最大 5e-4（ピーク 0.43 に対して）しか違いません
 - LibTorch の CPU スレッドは、仕事を待つ間に空回りせず休むように設定しています（`OMP_WAIT_POLICY=PASSIVE`、
   自分で設定した値があればそちらを使います）。GPU で合成中の CPU 使用率が 64% から 5% に下がり、CPU だけでも少し速くなります
@@ -277,6 +278,73 @@ VRAM が 6〜8 GB の GPU では `--model-precision bf16` を推奨します。
   指定の精度で確保したパラメーターへ safetensors から直接読み込みます（中間のバイト配列とコピーをなくした）。
   GPU + bf16 では、CPU 側で fp32 の重みを一度全部持つこともなくなりました（v4-Large で 13 GB → 6.6 GB）。
   meta デバイスの指定はスレッドごとなので（`Model/ModelInit.cs`）、別のスレッドの合成には影響しません
+
+### CPU での int8（`--codec-precision int8`、`--model-precision int8` と ONNX の int8）
+
+CPU で時間の大半を占めるコーデックのデコードと DiT を、8 ビットの整数の積で計算します。**CPU では既定で int8 です**
+（`irodori-tts` と `irodori-tts-server`。AVX2 のない CPU では fp32）。音声は fp32 と少し変わり、同じ文の少し違うテイクになります。
+Python 版と同じ音声が必要なときは `--model-precision fp32 --codec-precision fp32` を指定してください。ライブラリの
+`RuntimeOptions` の既定は fp32 のままなので、int8 にするには `ModelPrecision` と `CodecPrecision` に `"int8"` を指定します。
+v4.1-Small-MF（CPU の既定のモデル）では、8 文の合成が 49.9〜52.2 秒から 16.8〜16.9 秒になり（RTFx 1.0 → 3.0）、fp32 との
+log-mel の差は 1.19 dB、ピークのメモリーは同じでした（2026-12-15）。
+i7-13700H（14 スレッド、AVX-VNNI）で、8 文（51〜53 秒分の音声、参照音声あり）を合成した実測です（2026-12-14。v5-Small-MF の
+int8 の列は下に書いた調整のあとの 2026-12-15 の値です）。
+
+| | fp32 | int8 |
+| --- | --- | --- |
+| v5-Small-MF（TorchSharp）: デコード | 23.9〜24.0 秒 | **5.7〜6.0 秒**（`--codec-precision int8`） |
+| 同: サンプリング（デコーダーは int8） | 11.9〜12.1 秒 | **6.1〜6.5 秒**（`--model-precision int8`） |
+| 同: 合計の RTFx（1 秒で何秒分の音声を作れるか） | 1.40 | 2.59〜2.63（デコーダーのみ）→ **3.52〜3.72**（両方） |
+| v4.1-Small-MF（ONNX / CPU）: サンプリング | 7.3〜7.7 秒 | **4.1 秒**（int8 の DiT） |
+| 同: デコード（DiT は int8） | 23.8〜24.0 秒 | **5.1〜5.4 秒**（int8 のデコーダー） |
+| 同: 合計の RTFx | 1.76〜1.78 | **5.0〜5.3** |
+| v4.1-Small（ONNX / CPU, RF 40 ステップ）: サンプリング | 144.8 秒（DiT fp16） | **69.0 秒** |
+
+- **`--codec-precision int8`**（TorchSharp、CPU のみ。`RuntimeOptions.CodecPrecision = "int8"`）: コーデックのデコーダーを、
+  LibTorch を使わない C# の実装（`Codec/Int8Decoder.cs`）で動かします。重みは出力チャンネルとタップごと、入力はフレームごとに
+  1 つのスケールで 8 ビットにし、AVX-VNNI（`vpdpbusd`）または AVX2（`vpmaddubsw` と `vpmaddwd`）で整数のまま足し合わせます。Snake は次の畳み込みの入力の量子化と一度に、
+  残差の足し算は畳み込みの最後に行います。参照音声のエンコードは fp32 のままです
+  - fp32 のデコーダーとの差は SNR 約 32 dB です。最後のブロック（48 kHz、96 チャンネル）だけは入力を 2 段（約 16 ビット）で
+    表します。8 ビットでは、音声にほとんど成分のない 16〜20 kHz に量子化の雑音が乗り、fp32 より 4〜7 dB 大きくなっていました
+    （2 段にすると +0.3 dB 以内）
+  - デコードを繰り返すあいだ、最長の文の大きさの作業領域（10 秒の区切りで約 0.5 GB）を持ち続けます
+- **`--model-precision int8`**（TorchSharp、CPU のみ。`RuntimeOptions.ModelPrecision = "int8"`）: 拡散ブロックの Linear のうち、
+  毎ステップ対象フレームに掛かるもの（アテンションの q / k / v / gate / 出力と MLP）を同じ int8 の積（`Linear.UseCpuInt8`）で
+  計算します。重みは出力行ごとに 8 ビットにして fp32 の重みは捨てます（int8 量子化チェックポイントなら、その値をそのまま使います）。
+  入力は行ごとに 8 ビット、MLP の出力射影（w2）の入力だけは 2 段です。条件の K/V の射影やテキストエンコーダーは fp32 のままです
+  - サンプリングの道筋が少し変わるので、同じ文の少し違うテイクになります。fp32 との log-mel の差は平均 1.05 dB で、
+    ONNX の int8 の DiT（1.27 dB）と同じくらいです。全部の入力を 2 段にしても 1.02 dB で、残りは重みの丸めによるものです
+  - v5-Small-Quantized（int8、RF）でも使えます（8 ステップで、サンプリングが 42.9 秒 → 22.4 秒）
+- **int8 の DiT**（ONNX、CPU）: `export_onnx.py` が `dit_context_int8.onnx` と `dit_step_kv_int8.onnx` も書き出し（重みは int8、
+  入力は呼び出しごとに量子化）、CPU で実行するときはそれを使います（`--onnx-dit-float` / `OnnxRuntimeOptions.DitInt8 = false` で無効。
+  WebGPU では使いません）。アテンションの積は fp32 のままです。サンプリングの道筋が変わるので、同じ文の別のテイクのような音声になります。
+  以前に書き出したフォルダでは `export_onnx.py --only dit_context dit_step_kv` で書き出し直すと使えます。
+  既定で使うのは AVX-VNNI か AVX512-VNNI がある CPU だけです。それがない x86 の CPU では、ONNX Runtime の int8 の積
+  （AVX2 の vpmaddubsw）が 16 ビットで飽和して結果が崩れることがあるため（Intel SDE で Haswell として試した層で SNR 8 dB）、
+  fp32 の DiT を使います（ログに書きます）。TorchSharp の int8 は自前のカーネルなので、AVX2 でも結果は正確です
+- **int8 のデコーダー**（ONNX、CPU）: `export_onnx.py` が `dacvae_decoder_weights.safetensors`（weight norm を適用したデコーダーの
+  重み。畳み込みは fp16 で 131 MB）も書き出し、CPU で実行するときは `dacvae_decoder.onnx` の代わりに上と同じ int8 のデコーダーを
+  使います（`--onnx-decoder-fp32` / `OnnxRuntimeOptions.DecoderInt8 = false` で無効）。ONNX Runtime の fp32 のデコーダーとの差は
+  SNR 約 30 dB です。以前に書き出したフォルダでは `export_onnx.py --only dacvae_decoder` で書き出し直すと使えます
+- 積の計算（カーネル）は CPU に合わせて選びます。AVX-VNNI（第 12 世代以降の Intel Core、Zen 5）があればそれを、なければ
+  AVX2（Haswell 以降の Intel、Zen 以降の AMD）を使い、どちらの結果もビット単位で同じです。使うかどうかは CPU の申告
+  （CPUID と OS の対応）で決め、さらに最初に使う前に小さな層で素朴な実装と結果がビット単位で一致するかを確かめ、一致しなければ
+  1 つ下のカーネルに下げます。持っていない命令を実行することはありません（.NET はそのときに例外を投げ、不正命令で落ちることは
+  ありません）。使ったカーネルはログに `[backend] int8 kernel: ...` と出ます。環境変数 `IRODORI_INT8_KERNEL`（`avxvnni` / `avx2` /
+  `plain`）で上限を下げられます（調査用）
+  - AVX2 のカーネルは AVX-VNNI の約半分の速さです。同じ PC で AVX2 に制限すると、デコードは 12.5〜14.9 秒（LibTorch の fp32 は
+    23.9〜24.0 秒）、`--model-precision int8` のサンプリングは fp32 より 7〜13% 速くなりました
+  - AVX2 もない CPU では、int8 を指定しても（ログに書いて）fp32 で計算します
+- 重みは、1 回の積で読む 16 出力チャンネル分が連続するように並べ、64 バイト境界に置いています（以前の並びでは 1024 出力を超える層で
+  4 KB ページをまたぎ続けて、入力の畳み込みが 20 分の 1 の速さになっていました）。仕事の単位は 16 出力チャンネル × 最大 96 フレームで、
+  P コアと E コアのあいだで負荷が偏らないように細かく分けます。Snake の sin² は多項式で計算します（`Vector256.Sin` の 17 倍速く、
+  誤差は |αx| < 10⁴ で 3.3×10⁻⁷）。これらで、調整前と交互に 3 回ずつ測って、v5-Small-MF のサンプリングが 6.9〜7.5 秒 → 6.1〜6.5 秒、デコードが
+  6.4〜6.7 秒 → 5.7〜6.0 秒、ONNX（v4.1-Small-MF）のデコードが 6.1〜7.1 秒 → 5.3〜6.1 秒になりました（2026-12-15。別のプロセスが
+  CPU を使っていた時間帯で、上の表より全体に遅めです）
+
+参考にした [irodori-cpu](https://github.com/nyosegawa/irodori-cpu)（AVX-512 の C++ 実装）の記録でも、f32 のままでは CPU の
+積和の上限の 7〜8 割に達していて伸びしろが少なく、int8 で上限そのものを上げていました。この PC でも、LibTorch の fp32 の
+畳み込みは大きな行列積（455 GFLOPS）の 3〜8 割で動いており、書き方を変えるだけでは速くなりませんでした。
 
 ### そのほかの高速化
 
@@ -429,6 +497,7 @@ CUDA の GPU では、モデルを読み込む前の空きメモリを予算と�
 | 終了コード `3` | ポートが使われている。モデルを読む前に確かめて、すぐ終わります。起動する側は別のポートで起動し直せます |
 | 終了コード `1` | オプションやモデルの指定の誤り（理由は標準エラー / ログ） |
 | `--model-precision tf32` / `bf16` | CPU で動くことになったときは fp32 で動きます（起動する側は CUDA が使えるかを事前に知れないため） |
+| `--model-precision int8` | 逆に CUDA で動くことになったときは fp32 で動きます（AVX2 のない CPU でも fp32） |
 | ウォームアップ | GPU では、待ち受けを始めてから裏で 1 回合成します（`--no-warmup` で無効）。その後、声フォルダの全部の声の参照音声を処理します |
 | `/health` | 起動の進み具合（`models[].status`、`onnx_model.state`）を UI に出すのに使えます |
 
@@ -486,29 +555,32 @@ dotnet publish src/IrodoriTts.Server -c Release -r win-x64 --self-contained true
 ### サーバーによるモデルの自動取得
 
 `--onnx-dir` を渡さなくても、**NVIDIA 以外の単体 GPU**（AMD Radeon、Intel Arc など）の PC では、
-`irodori-tts-server` が ONNX モデル（MeanFlow 版、約 3 GB）を自動で取得して切り替えます。
+`irodori-tts-server` が ONNX モデル（MeanFlow 版、約 3.8 GB）を Hugging Face の
+[mikasa0231/Irodori-TTS-v4.1-Small-MF-ONNX](https://huggingface.co/mikasa0231/Irodori-TTS-v4.1-Small-MF-ONNX) から自動で取得して切り替えます。
 
 1. 起動直後は、すぐ使える TorchSharp CPU + MeanFlow 版で受け付けます
-2. 裏で `https://github.com/nmori/irodori-TTS-csharp/releases/download/onnx-models/irodori-onnx.json` を読み、分割 ZIP を `%LOCALAPPDATA%\IrodoriTts\onnx`
-   （`IRODORI_TTS_CACHE` があればその下の `onnx`）に取得します。分割ファイルごとと ZIP 全体の SHA-256 を確かめ、
-   途中で切れたら続きから取り直します。取得中の空き容量は約 7 GB 必要です
-3. 展開して完了の印を書いたら、ONNX モデルを読み込んでウォームアップし、合成の合間に切り替えます
+2. 裏でリポジトリの `main` をコミットに解決し、そのコミットのファイルを `%LOCALAPPDATA%\IrodoriTts\onnx`
+   （`IRODORI_TTS_CACHE` があればその下の `onnx`）に取得します。ファイルごとに Hub の示すハッシュ（大きいファイルは SHA-256、
+   ほかは git の blob ID）を確かめ、途中で切れたら続きから取り直します
+3. そろったら完了の印を書き、ONNX モデルを読み込んでウォームアップし、合成の合間に切り替えます
    （合成中のリクエストは終わるのを待ちます）。以前のエンジンは解放します
-4. 次回からは最初から ONNX モデルで起動します。一覧に新しい版が載ると、同じ流れで取得して切り替え、古い版を消します
+4. 次回からは最初から ONNX モデルで起動します。リポジトリが更新されると、**変わったファイルだけ**を取得し
+   （同じファイルは手元の版から複写）、切り替えて古い版を消します。以前の GitHub Releases の分割 ZIP で取得したものがあれば、
+   同じファイルはそこから複写し、最後に消します
 
-進み具合は `/health` の `onnx_model`（`state`: pending / checking / downloading / verifying / extracting / loading / ready / failed、
+進み具合は `/health` の `onnx_model`（`state`: pending / checking / downloading / verifying / loading / ready / failed、
 `downloaded_bytes` / `total_bytes`）で分かります。失敗しても今のエンジンのまま動き続けます。
 
 | オプション | 内容 |
 | --- | --- |
 | `--no-onnx-download` | 取得・更新しない（取得済みのものは使う） |
 | `--onnx-auto` | NVIDIA や単体 GPU のない PC でも使う（単体 GPU がなければ CPU で動かす） |
-| `--onnx-manifest-url <URL>` | 一覧の場所（`IRODORI_ONNX_MANIFEST_URL`） |
-| `--onnx-model <ID>` / `--onnx-store <DIR>` | 一覧の中のモデル ID（既定 `irodori-v4.1-small-mf`）/ 保存先 |
+| `--onnx-repo <REPO>` / `--onnx-revision <REV>` | 取得元の Hugging Face のリポジトリ（`IRODORI_ONNX_REPO`）/ ブランチ・タグ・コミット（`IRODORI_ONNX_REVISION`、既定 `main`） |
+| `--onnx-store <DIR>` | 保存先 |
 
 `--onnx-dir`・`--checkpoint`・`--hf-checkpoint`・`--model-device` を指定したときは、指定のとおりに動き、取得もしません。
-配布物（分割 ZIP と一覧）は [tools/onnx_export/package_onnx.py](tools/onnx_export/README.md) で作ります。
-ZIP の `LICENSES/` に、元のモデルのライセンス（MIT: Aratako, SB Intuitions / Apache-2.0: Meta の DACVAE）と倫理上の注意を入れています。
+配布するリポジトリは [tools/onnx_export/publish_onnx_hf.py](tools/onnx_export/README.md) で作ります。モデルカードと `LICENSES/` に、
+元のモデルのライセンス（MIT: Aratako, SB Intuitions / Apache-2.0: Meta の DACVAE）と倫理上の制限を入れています。
 
 ```powershell
 irodori-tts --onnx-dir D:\models\irodori-v4.1-small-mf-onnx --text "こんにちは。" --ref-wav reference.wav --output-wav out.wav

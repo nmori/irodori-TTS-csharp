@@ -41,13 +41,23 @@ public class EngineOptionTests
     }
 
     [Theory]
+    [InlineData("cpu", true, "int8")]
+    [InlineData("cpu", false, "fp32")]
+    [InlineData("cuda", true, "fp32")]
+    [InlineData("cuda:1", true, "fp32")]
+    public void TheDefaultPrecisionIsInt8OnTheCpu(string device, bool cpuInt8Supported, string expected) =>
+        Assert.Equal(expected, IrodoriTts.Hosting.TtsBackend.DefaultPrecision(device, cpuInt8Supported));
+
+    [Theory]
     [InlineData("tf32", "cuda", "tf32")]
     [InlineData("bf16", "cuda:0", "bf16")]
     [InlineData("fp32", "cpu", "fp32")]
     [InlineData("tf32", "cpu", "fp32")]
     [InlineData("bf16", "cpu", "fp32")]
+    [InlineData("int8", "cpu", "int8")]
+    [InlineData("int8", "cuda", "fp32")]
     [InlineData("fp16", "cpu", "fp16")] // unknown: left for ResolveDType to refuse with its message
-    public void ACudaOnlyPrecisionFallsBackToFp32OffCuda(string precision, string device, string expected)
+    public void APrecisionTheDeviceCannotRunFallsBackToFp32(string precision, string device, string expected)
     {
         var log = new List<string>();
         Assert.Equal(expected, IrodoriTts.Hosting.TtsBackend.FitPrecisionToDevice(precision, device, log.Add));
