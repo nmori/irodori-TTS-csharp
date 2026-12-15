@@ -191,6 +191,45 @@ public class Int8CodecTests
         Assert.Equal(got.data<float>().ToArray(), decoder.Decode(latent.contiguous().data<float>().ToArray(), frames));
     }
 
+    [Theory]
+    [InlineData("decoder.model.1.block.0.alpha")]
+    [InlineData("decoder.model.2.block.4.block.2.alpha")]
+    [InlineData("decoder.wm_model.encoder_block.pre.0.alpha")]
+    public void Int8DecoderRejectsAlphasThatDoNotMatchTheChannels(string key)
+    {
+        using var _ = torch.NewDisposeScope();
+        var model = new DacVaeModel(new DacVaeConfig
+        {
+            EncoderDim = 8, EncoderRates = [2, 2], LatentDim = 64, DecoderDim = 128, DecoderRates = [2, 2], CodebookDim = 32,
+        });
+        var weights = new Dictionary<string, (float[] Data, long[] Shape)>(StringComparer.Ordinal);
+        foreach (var (name, module) in model.named_modules())
+        {
+            switch (module)
+            {
+                case NormConvBase conv:
+                    var w = conv.WeightCpu(out var shape);
+                    weights[name + ".weight"] = (w, shape);
+                    weights[name + ".bias"] = (conv.BiasCpu(), [shape[0]]);
+                    break;
+                case Snake1d snake:
+                    var a = snake.AlphaCpu();
+                    weights[name + ".alpha"] = (a, [a.Length]);
+                    break;
+            }
+        }
+        Int8Decoder.WeightSource source = (string k, out long[] shape) =>
+        {
+            var (data, s) = weights[k];
+            shape = s;
+            return data;
+        };
+        Assert.Equal(4, new Int8Decoder(source).HopLength);  // the weights as they are load
+        weights[key] = ([1f], [1]);   // one α for a layer of many channels
+        var e = Assert.Throws<InvalidDataException>(() => new Int8Decoder(source));
+        Assert.Contains(key, e.Message);
+    }
+
     [Fact]
     public void Int8DecoderStaysCloseToTheFloatDecoder()
     {

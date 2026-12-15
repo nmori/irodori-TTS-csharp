@@ -74,6 +74,8 @@ public sealed class Int8Decoder
         _outProj = Conv(W("quantizer.out_proj.weight", out var pshape), V("quantizer.out_proj.bias"), pshape, 1);
         _latentDim = (int)pshape[1];
         _input = Conv(W("decoder.model.0.weight", out var ishape), V("decoder.model.0.bias"), ishape, 1);
+        Require(_input.InChannels == _outProj.OutChannels, "decoder.model.0", _input.InChannels, _outProj.OutChannels);
+        int channels = _input.OutChannels;
         var blocks = new List<Block>();
         for (int i = 1; ; i++)
         {
@@ -82,7 +84,10 @@ public sealed class Int8Decoder
             float[] uw;
             try { uw = W($"{b}.1.weight", out ushape); }
             catch (KeyNotFoundException) { break; }
+            if (ushape.Length != 3) throw new InvalidDataException($"{b}.1.weight should have 3 dimensions.");
             int cin = (int)ushape[0], cout = (int)ushape[1], s = (int)ushape[2] / 2; // [in][out][2s]
+            Require(cin == channels, $"{b}.1", cin, channels);
+            if (uw.LongLength != ushape[0] * ushape[1] * ushape[2]) throw new InvalidDataException($"{b}.1.weight does not match its shape.");
             if (ushape[2] != 2 * s || s % 2 != 0)
             {
                 throw new NotSupportedException($"Unexpected upsampling kernel {ushape[2]} in decoder block {i}.");
@@ -91,22 +96,31 @@ public sealed class Int8Decoder
             var units = new[] { (4, 1), (5, 3), (8, 9) }.Select(u =>
             {
                 string r = $"{b}.{u.Item1}.block";
-                return new Unit(
-                    SnakeOf(V($"{r}.0.alpha")),
+                var unit = new Unit(
+                    SnakeOf(V($"{r}.0.alpha"), cout, $"{r}.0"),
                     Conv(W($"{r}.1.weight", out var c1), V($"{r}.1.bias"), c1, u.Item2),
-                    SnakeOf(V($"{r}.2.alpha")),
+                    SnakeOf(V($"{r}.2.alpha"), cout, $"{r}.2"),
                     Conv(W($"{r}.3.weight", out var c2), V($"{r}.3.bias"), c2, 1));
+                foreach (var (conv, name) in new[] { (unit.Conv1, $"{r}.1"), (unit.Conv2, $"{r}.3") })
+                {
+                    Require(conv.InChannels == cout, name, conv.InChannels, cout);
+                    Require(conv.OutChannels == cout, name, conv.OutChannels, cout);
+                }
+                return unit;
             }).ToArray();
             // ConvTranspose1d's padding (stride + 1) / 2 crops s / 2 rows on each side for an even stride.
-            blocks.Add(new Block(SnakeOf(V($"{b}.0.alpha")), Polyphase(uw, V($"{b}.1.bias"), cin, cout, s), s, cout, s / 2, units));
+            blocks.Add(new Block(SnakeOf(V($"{b}.0.alpha"), cin, $"{b}.0"), Polyphase(uw, V($"{b}.1.bias"), cin, cout, s), s, cout, s / 2, units));
+            channels = cout;
         }
         if (blocks.Count == 0) throw new InvalidDataException("The decoder weights have no upsampling blocks.");
         _blocks = blocks.ToArray();
         _hop = _blocks.Aggregate(1, (h, b) => h * b.Stride);
         const string pre = "decoder.wm_model.encoder_block.pre";
-        _outSnake = SnakeOf(V($"{pre}.0.alpha"));
+        _outSnake = SnakeOf(V($"{pre}.0.alpha"), channels, $"{pre}.0");
         var ow = W($"{pre}.1.weight", out var oshape); // [1][C][k]
-        if (oshape[0] != 1 || oshape[2] % 2 != 1) throw new NotSupportedException("Expected a mono output convolution with an odd kernel.");
+        if (oshape.Length != 3 || oshape[0] != 1 || oshape[2] % 2 != 1) throw new NotSupportedException("Expected a mono output convolution with an odd kernel.");
+        Require(oshape[1] == channels, $"{pre}.1", oshape[1], channels);
+        if (ow.LongLength != oshape[1] * oshape[2]) throw new InvalidDataException($"{pre}.1.weight does not match its shape.");
         _outChannels = (int)oshape[1];
         _outKernel = (int)oshape[2];
         _outWeight = new float[_outKernel * _outChannels];
@@ -153,11 +167,26 @@ public sealed class Int8Decoder
     public long WeightBytes =>
         _outProj.Bytes + _input.Bytes + _blocks.Sum(b => b.Upsample.Bytes + b.Units.Sum(u => u.Conv1.Bytes + u.Conv2.Bytes));
 
-    private static Snake SnakeOf(float[] alpha) => new(alpha, alpha.Select(v => (float)(1.0 / (v + 1e-9))).ToArray());
+    /// <summary>
+    /// A Snake over <paramref name="channels"/> channels. Its α are read through pointers in the decoder's loops,
+    /// so a model whose α do not match the channels is rejected here rather than read past.
+    /// </summary>
+    private static Snake SnakeOf(float[] alpha, int channels, string name)
+    {
+        Require(alpha.Length == channels, name + ".alpha", alpha.Length, channels);
+        return new(alpha, alpha.Select(v => (float)(1.0 / (v + 1e-9))).ToArray());
+    }
+
+    private static void Require(bool consistent, string name, long got, long expected)
+    {
+        if (!consistent) throw new InvalidDataException($"Decoder weight {name} has {got} channels where {expected} were expected.");
+    }
 
     /// <summary>A stride-1 Conv1d, [out][in][k], padded by (k - 1) * dilation / 2 on each side.</summary>
     private static Int8Conv1d Conv(float[] w, float[] bias, long[] shape, int dilation)
     {
+        if (shape.Length != 3 || w.LongLength != shape[0] * shape[1] * shape[2])
+            throw new InvalidDataException($"A decoder convolution's weights ({w.LongLength} values) do not match its shape [{string.Join(", ", shape)}].");
         int k = (int)shape[2], pad = (k - 1) * dilation / 2;
         return new Int8Conv1d(w, bias, (int)shape[0], (int)shape[1], k, dilation, pad, pad);
     }
@@ -169,6 +198,7 @@ public sealed class Int8Decoder
     /// </summary>
     private static Int8Conv1d Polyphase(float[] w, float[] bias, int cin, int cout, int s)
     {
+        if (bias.Length != cout) throw new InvalidDataException($"An upsampling bias has {bias.Length} values for {cout} channels.");
         int k2 = 2 * s;
         var wc = new float[s * cout * cin * 2]; // [(r, co)][ci][tap]
         for (int r = 0; r < s; r++)

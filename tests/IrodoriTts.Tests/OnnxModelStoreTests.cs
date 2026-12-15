@@ -243,6 +243,26 @@ public sealed class OnnxModelStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ACopyLeftByAnInterruptedRunIsRemoved()
+    {
+        string first = _hub.Push(Model());
+        await Install();
+        var files = Model();
+        files["tokenizer/tokenizer.json"] = Encoding.UTF8.GetBytes("{\"tok\":2}");
+        string second = _hub.Push(files);
+        // A run stopped while copying a file over (the file has changed since, so nothing overwrites it).
+        string stale = Path.Combine(_root, StoreId, second + ".staging", Folder, "tokenizer", "tokenizer.json.copy");
+        Directory.CreateDirectory(Path.GetDirectoryName(stale)!);
+        File.WriteAllBytes(stale, Bytes(40_000, 3));
+
+        string dir = await Install();
+
+        Assert.Equal(Weights, File.ReadAllBytes(Path.Combine(dir, "dit_step.onnx.data")));
+        Assert.Empty(Directory.EnumerateFiles(_root, "*.copy", SearchOption.AllDirectories));
+        Assert.False(Directory.Exists(Path.Combine(_root, StoreId, first)));
+    }
+
+    [Fact]
     public async Task TheOldZipInstallIsReusedThenRemoved()
     {
         // As the GitHub-release installer left it: <root>\irodori-v4.1-small-mf\<version>\<folder>\ and .complete.

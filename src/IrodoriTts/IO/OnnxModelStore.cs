@@ -251,13 +251,18 @@ public static partial class OnnxModelStore
         {
             // Installed: tidy up only if no other process is changing the store (it tidies up itself when done),
             // rather than waiting for it.
-            await using var held = FileLock.TryAcquire(lockPath);
-            if (held is not null && ModelFolder(versionDir) is not null)
+            var held = FileLock.TryAcquire(lockPath);
+            if (held is null) return ready;
+            await using (held)
             {
-                RecordRevision(versionDir, revision);
-                RemoveOtherVersions(root, storeDir, version.Commit);
+                if (ModelFolder(versionDir) is string still)
+                {
+                    RecordRevision(versionDir, revision);
+                    RemoveOtherVersions(root, storeDir, version.Commit);
+                    return still;
+                }
             }
-            return ready;
+            // Removed by a process that installed another version in the meantime: install this one again.
         }
 
         await using (await FileLock.AcquireAsync(lockPath,
@@ -282,6 +287,11 @@ public static partial class OnnxModelStore
         string staging = versionDir + ".staging";
         string folder = Path.Combine(staging, version.Folder);
         System.IO.Directory.CreateDirectory(folder);
+        // Copies an interrupted run left half done: they would hold their space against the check below.
+        foreach (var copy in System.IO.Directory.EnumerateFiles(staging, "*.copy", SearchOption.AllDirectories))
+        {
+            try { File.Delete(copy); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
         string Local(string baseDir, ModelFile f) => Path.Combine(baseDir, f.Path.Replace('/', Path.DirectorySeparatorChar));
 
         // What is still missing, and which of it an installed version (or the old ZIP install) already has.
