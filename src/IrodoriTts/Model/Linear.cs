@@ -40,8 +40,11 @@ public sealed class Linear : nn.Module<Tensor, Tensor>
     private Int8Conv1d? _cpuInt8Own;
     private int _cpuInt8Planes = 1;
 
-    // The activations of the calling thread, quantized for _cpuInt8 (reused across layers and calls).
-    [ThreadStatic] private static QuantizedRows? t_rows;
+    // Quantized activations for _cpuInt8, lent to one call at a time and kept for the next (inference runs one
+    // request at a time, so one buffer is enough; a concurrent call makes its own). Not thread-static: the server
+    // runs requests on pool threads, and each would keep its own buffer. Above KeptRowBytes it is left to the GC.
+    private static QuantizedRows? s_spareRows;
+    private const long KeptRowBytes = 64L << 20;
 
     public long InFeatures { get; }
     public long OutFeatures { get; }
@@ -299,7 +302,20 @@ public sealed class Linear : nn.Module<Tensor, Tensor>
         if (rows == 0) return y;
         int inF = (int)InFeatures;
         using var xc = x.contiguous();
-        var q = t_rows ??= new QuantizedRows();
+        var q = Interlocked.Exchange(ref s_spareRows, null) ?? new QuantizedRows();
+        try
+        {
+            QuantizedForward(xc, y, q, rows, inF);
+        }
+        finally
+        {
+            if (q.Capacity <= KeptRowBytes) Interlocked.Exchange(ref s_spareRows, q);
+        }
+        return y;
+    }
+
+    private unsafe void QuantizedForward(Tensor xc, Tensor y, QuantizedRows q, long rows, int inF)
+    {
         int planes = _cpuInt8Planes;
         q.Reset(inF, checked((int)rows), planes);
         // Tensor.bytes spans the tensor's own (native, unmoving) memory, so its address stays valid after fixed.
@@ -316,7 +332,6 @@ public sealed class Linear : nn.Module<Tensor, Tensor>
             return residual;
         }, _ => { });
         fixed (byte* p = y.bytes) _cpuInt8!.Run(q, (float*)p, accumulate: false);
-        return y;
     }
 }
 

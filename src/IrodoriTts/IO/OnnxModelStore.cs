@@ -173,15 +173,47 @@ public static partial class OnnxModelStore
     /// <summary>
     /// The model folder of an installed version of <paramref name="repo"/> at <paramref name="revision"/>, or null:
     /// the version of that commit, or for a branch or tag the most recently installed version that was installed
-    /// for it (what it pointed to then; <see cref="InstallAsync(string, string, string, Action{OnnxModelStatus}?, Action{string}, CancellationToken)"/>
-    /// moves to its current commit).
+    /// for it (what it pointed to then; <see cref="InstallAsync(string, string, string, Action{OnnxModelStatus}?, Action{string}, CancellationToken, FileSelector?)"/>
+    /// moves to its current commit). With <paramref name="select"/>, only a version that has the files it picks.
     /// </summary>
-    public static string? FindInstalled(string root, string repo, string revision)
+    public static string? FindInstalled(string root, string repo, string revision, FileSelector? select = null)
     {
         string dir = Path.Combine(root, StoreId(repo));
         if (!System.IO.Directory.Exists(dir)) return null;
-        if (CommitId().IsMatch(revision)) return ModelFolder(Path.Combine(dir, revision));
-        return CompleteVersions(dir).Where(d => Revisions(d).Contains(revision)).Select(ModelFolder).FirstOrDefault(f => f is not null);
+        string? Usable(string versionDir) =>
+            ModelFolder(versionDir) is string folder && MissingFiles(versionDir, folder, select).Count == 0 ? folder : null;
+        if (CommitId().IsMatch(revision)) return Usable(Path.Combine(dir, revision));
+        return CompleteVersions(dir).Where(d => Revisions(d).Contains(revision)).Select(Usable).FirstOrDefault(f => f is not null);
+    }
+
+    /// <summary>
+    /// Picks the files of a version to install from all of its files (paths relative to the model folder, with '/'):
+    /// for example only the graphs the runtime opens on this device (<c>OnnxInferenceRuntime.FilesToOpen</c>).
+    /// <c>irodori_onnx.json</c> is always installed.
+    /// </summary>
+    public delegate IEnumerable<string> FileSelector(IReadOnlyList<string> files);
+
+    private static IReadOnlyList<ModelFile> Selected(IReadOnlyList<ModelFile> files, FileSelector? select)
+    {
+        if (select is null) return files;
+        var picked = select(files.Select(f => f.Path).ToList()).ToHashSet(StringComparer.Ordinal);
+        return files.Where(f => picked.Contains(f.Path) || f.Path == "irodori_onnx.json").ToList();
+    }
+
+    /// <summary>
+    /// The files <paramref name="select"/> picks from an installed version's list (<c>.files.json</c>) that its
+    /// model folder does not have. Files only arrive in the folder once checked, so the ones there are complete.
+    /// A version without the list (installed before it was kept) counts as whole.
+    /// </summary>
+    private static List<string> MissingFiles(string versionDir, string folder, FileSelector? select)
+    {
+        if (select is null) return [];
+        Dictionary<string, string>? hashes = null;
+        try { hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(Path.Combine(versionDir, FileList))); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
+        if (hashes is null) return [];
+        var picked = select(hashes.Keys.Order(StringComparer.Ordinal).ToList());
+        return picked.Where(p => !File.Exists(Path.Combine(folder, p.Replace('/', Path.DirectorySeparatorChar)))).ToList();
     }
 
     /// <summary>The branch / tag names a version directory was installed for.</summary>
@@ -294,35 +326,47 @@ public static partial class OnnxModelStore
         }
         string Local(string baseDir, ModelFile f) => Path.Combine(baseDir, f.Path.Replace('/', Path.DirectorySeparatorChar));
 
-        // What is still missing, and which of it an installed version (or the old ZIP install) already has.
-        var reuse = ReuseSources(root, storeDir, version.Commit);
+        // What is still missing, and which of it an installed version (or the old ZIP install) already has. The
+        // old ZIP install is shared by the stores of every repo, each under its own lock: its lock is held from
+        // looking into it until the copies are done, so that another store's install cannot remove it meanwhile.
         var missing = new List<ModelFile>();
         var copies = new List<(ModelFile File, string From)>();
-        foreach (var f in version.Files)
+        long fetch;
+        FileStream? legacyHeld = null;
+        if (System.IO.Directory.Exists(Path.Combine(root, LegacyStoreId)))
         {
-            if (File.Exists(Local(folder, f))) continue;  // checked and moved in by an earlier run
-            string? from = null;
-            foreach (var source in reuse)
-            {
-                if (await source.MatchAsync(f, cancellationToken).ConfigureAwait(false) is string path) { from = path; break; }
-            }
-            if (from is null) missing.Add(f);
-            else copies.Add((f, from));
+            legacyHeld = await FileLock.AcquireAsync(LegacyLockPath(root),
+                () => log("[onnx] another process is using the old ONNX model install; waiting ..."), cancellationToken).ConfigureAwait(false);
         }
-        long fetch = missing.Sum(f => f.Bytes);
-        // Bytes an interrupted run left: partial downloads, and finished ones that were not checked and moved yet.
-        long Left(string path) => File.Exists(path) ? new FileInfo(path).Length : 0;
-        long have = missing.Sum(f => Math.Min(f.Bytes, Left(Local(downloads, f)) + Left(Local(downloads, f) + ".partial")));
-        EnsureFreeSpace(storeDir, fetch - have + copies.Sum(c => c.File.Bytes));
-        log($"[onnx] installing ONNX model {version.Repo} {version.ShortCommit}: {fetch / 1048576.0:F0} MB to download" +
-            (copies.Count > 0 ? $", {copies.Sum(c => c.File.Bytes) / 1048576.0:F0} MB already here" : ""));
-
-        foreach (var (f, from) in copies)
+        await using (legacyHeld)
         {
-            string dst = Local(folder, f);
-            System.IO.Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
-            await Task.Run(() => File.Copy(from, dst + ".copy", overwrite: true), cancellationToken).ConfigureAwait(false);
-            File.Move(dst + ".copy", dst, overwrite: true);
+            var reuse = ReuseSources(root, storeDir, version.Commit);
+            foreach (var f in version.Files)
+            {
+                if (File.Exists(Local(folder, f))) continue;  // checked and moved in by an earlier run
+                string? from = null;
+                foreach (var source in reuse)
+                {
+                    if (await source.MatchAsync(f, cancellationToken).ConfigureAwait(false) is string path) { from = path; break; }
+                }
+                if (from is null) missing.Add(f);
+                else copies.Add((f, from));
+            }
+            fetch = missing.Sum(f => f.Bytes);
+            // Bytes an interrupted run left: partial downloads, and finished ones that were not checked and moved yet.
+            long Left(string path) => File.Exists(path) ? new FileInfo(path).Length : 0;
+            long have = missing.Sum(f => Math.Min(f.Bytes, Left(Local(downloads, f)) + Left(Local(downloads, f) + ".partial")));
+            EnsureFreeSpace(storeDir, fetch - have + copies.Sum(c => c.File.Bytes));
+            log($"[onnx] installing ONNX model {version.Repo} {version.ShortCommit}: {fetch / 1048576.0:F0} MB to download" +
+                (copies.Count > 0 ? $", {copies.Sum(c => c.File.Bytes) / 1048576.0:F0} MB already here" : ""));
+
+            foreach (var (f, from) in copies)
+            {
+                string dst = Local(folder, f);
+                System.IO.Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+                await Task.Run(() => File.Copy(from, dst + ".copy", overwrite: true), cancellationToken).ConfigureAwait(false);
+                File.Move(dst + ".copy", dst, overwrite: true);
+            }
         }
 
         long done = 0, lastLogged = -1;
@@ -453,10 +497,15 @@ public static partial class OnnxModelStore
         string legacy = Path.Combine(root, LegacyStoreId);
         if (System.IO.Directory.Exists(legacy))
         {
+            // Not while another store's install is copying from it (it removes it itself afterwards).
+            using var held = FileLock.TryAcquire(LegacyLockPath(root));
             // Its installer held .lock in a version's .download folder while installing.
-            if (!System.IO.Directory.EnumerateFiles(legacy, ".lock", SearchOption.AllDirectories).Any()) TryDelete(legacy);
+            if (held is not null && !System.IO.Directory.EnumerateFiles(legacy, ".lock", SearchOption.AllDirectories).Any()) TryDelete(legacy);
         }
     }
+
+    /// <summary>The lock on the old ZIP install, next to it (its own folder is removed when it is done with).</summary>
+    private static string LegacyLockPath(string root) => Path.Combine(root, LegacyStoreId + ".lock");
 
     private static void TryDelete(string dir)
     {

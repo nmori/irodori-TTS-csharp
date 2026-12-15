@@ -283,6 +283,23 @@ public sealed class OnnxModelStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task TheOldZipInstallStaysWhileAnotherStoreIsCopyingFromIt()
+    {
+        _hub.Push(Model());
+        await Install();
+        // Another repo's install (under its own store lock) is copying from the old ZIP install.
+        string legacy = Path.Combine(_root, "irodori-v4.1-small-mf");
+        Directory.CreateDirectory(Path.Combine(legacy, "20261014"));
+        await using (FileLock.TryAcquire(Path.Combine(_root, "irodori-v4.1-small-mf.lock")))
+        {
+            await Install();
+            Assert.True(Directory.Exists(legacy));
+        }
+        await Install();
+        Assert.False(Directory.Exists(legacy));
+    }
+
+    [Fact]
     public async Task ADifferentFileWithTheSameNameIsNotReused()
     {
         _hub.Push(Model());

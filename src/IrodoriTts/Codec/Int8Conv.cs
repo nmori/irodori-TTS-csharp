@@ -48,6 +48,9 @@ internal sealed unsafe class QuantizedRows
     public int Length { get; private set; }
     public int Planes { get; private set; } = 1;
 
+    /// <summary>Bytes the buffers hold (they only grow).</summary>
+    public long Capacity => _data[0].LongLength + _data[1].LongLength + 4L * (_scales[0].Length + _scales[1].Length);
+
     /// <summary>Row <paramref name="row"/> (from -<see cref="Margin"/>) of the values of plane <paramref name="plane"/>.</summary>
     public byte* Row(int row, int plane = 0) => (byte*)Unsafe.AsPointer(ref _data[plane][0]) + (long)(Margin + row) * Channels;
 
