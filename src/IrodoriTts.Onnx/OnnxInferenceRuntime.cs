@@ -191,16 +191,18 @@ public sealed class OnnxInferenceRuntime : IDisposable
     /// int8 weights use the full range, and on an x86 CPU without AVX-VNNI or AVX512-VNNI ONNX Runtime multiplies
     /// with vpmaddubsw, whose 16-bit sums of two products saturate: under Intel SDE as Haswell, a test layer's
     /// output fell to an SNR of 8 dB (39 dB with VNNI, 2026-12-15). There the float32 DiT is the default. ARM64
-    /// sums in 32 bits.
+    /// sums in 32 bits. On x86 the answer is no when .NET cannot see the CPU's features (<c>DOTNET_EnableHWIntrinsic=0</c>
+    /// and the like turn them off for .NET only, not for ONNX Runtime).
     /// </summary>
     public static bool CpuIntegerProductsExact
     {
         get
         {
-            if (!System.Runtime.Intrinsics.X86.X86Base.IsSupported) return true;
+            var arch = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture;
+            if (arch is not (System.Runtime.InteropServices.Architecture.X64 or System.Runtime.InteropServices.Architecture.X86)) return true;
             if (System.Runtime.Intrinsics.X86.AvxVnni.IsSupported) return true;
             // AVX512-VNNI: CPUID leaf 7 ECX bit 11, usable when the OS keeps the AVX-512 state (Avx512F).
-            return System.Runtime.Intrinsics.X86.Avx512F.IsSupported
+            return System.Runtime.Intrinsics.X86.X86Base.IsSupported && System.Runtime.Intrinsics.X86.Avx512F.IsSupported
                 && (System.Runtime.Intrinsics.X86.X86Base.CpuId(7, 0).Ecx & (1 << 11)) != 0;
         }
     }
