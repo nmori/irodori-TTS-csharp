@@ -197,12 +197,21 @@ public static partial class OnnxModelStore
         }
     }
 
-    private static void RecordRevision(string versionDir, string? revision)
+    /// <summary>
+    /// Add <paramref name="revision"/> to the names <paramref name="versionDir"/> was installed for. Also done
+    /// without the store's lock (an installed version while another process installs), so the list has a lock of
+    /// its own, held only for the read and the write, and is replaced whole (readers never see half of it).
+    /// </summary>
+    private static async Task RecordRevisionAsync(string versionDir, string? revision, CancellationToken cancellationToken)
     {
-        if (revision is null || CommitId().IsMatch(revision)) return;
+        if (revision is null || CommitId().IsMatch(revision) || Revisions(versionDir).Contains(revision)) return;
+        await using var held = await FileLock.AcquireAsync(
+            Path.Combine(Path.GetDirectoryName(versionDir)!, ".revisions.lock"), null, cancellationToken).ConfigureAwait(false);
         var names = Revisions(versionDir);
         if (!names.Add(revision)) return;
-        File.WriteAllLines(Path.Combine(versionDir, RevisionList), names.Order(StringComparer.Ordinal));
+        string list = Path.Combine(versionDir, RevisionList);
+        File.WriteAllLines(list + ".tmp", names.Order(StringComparer.Ordinal));
+        File.Move(list + ".tmp", list, overwrite: true);
     }
 
     /// <summary>Version folders with the .complete marker, the most recently completed first.</summary>
@@ -252,12 +261,22 @@ public static partial class OnnxModelStore
             // Installed: tidy up only if no other process is changing the store (it tidies up itself when done),
             // rather than waiting for it.
             var held = FileLock.TryAcquire(lockPath);
-            if (held is null) return ready;
+            if (held is null)
+            {
+                // Still record the branch or tag, for FindInstalled when the Hub cannot be reached later. Best
+                // effort: the other process may be removing this version (it installs another one).
+                try { await RecordRevisionAsync(versionDir, revision, cancellationToken).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    log($"[onnx] could not record {revision} for {version.ShortCommit}: {ex.Message}");
+                }
+                return ready;
+            }
             await using (held)
             {
                 if (ModelFolder(versionDir) is string still)
                 {
-                    RecordRevision(versionDir, revision);
+                    await RecordRevisionAsync(versionDir, revision, cancellationToken).ConfigureAwait(false);
                     RemoveOtherVersions(root, storeDir, version.Commit);
                     return still;
                 }
@@ -273,7 +292,7 @@ public static partial class OnnxModelStore
                 await InstallFilesAsync(root, storeDir, version, report, log, cancellationToken).ConfigureAwait(false);
                 TryDelete(versionDir + ".download");
             }
-            RecordRevision(versionDir, revision);
+            await RecordRevisionAsync(versionDir, revision, cancellationToken).ConfigureAwait(false);
             RemoveOtherVersions(root, storeDir, version.Commit);
         }
         return ModelFolder(versionDir) ?? throw new InvalidDataException($"ONNX model {version.Repo} {version.ShortCommit} did not install.");

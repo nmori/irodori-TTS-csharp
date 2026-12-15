@@ -120,7 +120,8 @@ public sealed class OnnxModelStoreTests : IDisposable
                 lock (Requests)
                 {
                     Requests.Add((path, range));
-                    if (path == $"api/models/{Repo}/revision/main" && _head is not null)
+                    // main, and the tag v1 on the same commit.
+                    if ((path == $"api/models/{Repo}/revision/main" || path == $"api/models/{Repo}/revision/v1") && _head is not null)
                     {
                         data = Encoding.UTF8.GetBytes(RevisionJson(_head, _commits[_head]));
                     }
@@ -487,6 +488,23 @@ public sealed class OnnxModelStoreTests : IDisposable
         await Install();
         Assert.False(Directory.Exists(old));
         Assert.True(Directory.Exists(Path.Combine(_root, StoreId, second)));
+    }
+
+    [Fact]
+    public async Task ARevisionIsRecordedEvenWhileAnotherProcessHoldsTheLock()
+    {
+        _hub.Push(Model());
+        string dir = await Install();
+
+        await using (FileLock.TryAcquire(Path.Combine(_root, StoreId, ".lock")))
+        {
+            Assert.Equal(dir, await OnnxModelStore.InstallAsync(_root, Repo, "v1", null, _ => { }, CancellationToken.None));
+        }
+
+        // Offline later: the tag still finds the version.
+        Assert.Equal(dir, OnnxModelStore.FindInstalled(_root, Repo, "v1"));
+        Assert.Equal(dir, OnnxModelStore.FindInstalled(_root, Repo, "main"));
+        Assert.Empty(Directory.EnumerateFiles(_root, "*.tmp", SearchOption.AllDirectories));
     }
 
     [Fact]
