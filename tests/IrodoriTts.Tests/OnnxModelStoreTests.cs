@@ -222,6 +222,27 @@ public sealed class OnnxModelStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task AnInstalledFileDamagedSinceIsDownloadedRatherThanCopied()
+    {
+        _hub.Push(Model());
+        string firstDir = await Install();
+        // Same size, other bytes: the hash recorded at install still matches, the file does not.
+        var damaged = (byte[])Weights.Clone();
+        damaged[123] ^= 0xFF;
+        File.WriteAllBytes(Path.Combine(firstDir, "dit_step.onnx.data"), damaged);
+        var files = Model();
+        files["tokenizer/tokenizer.json"] = Encoding.UTF8.GetBytes("{\"tok\":2}");
+        _hub.Push(files);
+        lock (_hub.Requests) _hub.Requests.Clear();
+
+        string dir = await Install();
+
+        Assert.Equal(Weights, File.ReadAllBytes(Path.Combine(dir, "dit_step.onnx.data")));
+        Assert.Equal(1, _hub.FileRequests("dit_step.onnx.data"));
+        Assert.Equal(0, _hub.FileRequests("irodori_onnx.json"));
+    }
+
+    [Fact]
     public async Task TheOldZipInstallIsReusedThenRemoved()
     {
         // As the GitHub-release installer left it: <root>\irodori-v4.1-small-mf\<version>\<folder>\ and .complete.

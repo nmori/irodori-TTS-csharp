@@ -50,6 +50,7 @@ internal static class Cli
           --onnx-decoder-fp32          Decode with dacvae_decoder.onnx: not the fp16 one on WebGPU, nor the int8 decoder
                                        on the CPU (slower, bit-exact fp32 decoder)
           --onnx-dit-float             Do not use the int8 DiT (dit_*_int8.onnx) on the CPU (about 2x slower steps)
+                                       (used only with AVX-VNNI / AVX512-VNNI: ONNX Runtime's AVX2 int8 saturates)
           --webgpu-power <P>           high-performance (default) | low-power (integrated GPU)
 
         Runtime (torch backend):

@@ -52,7 +52,7 @@ public sealed class OnnxRuntimeOptions
     /// on the CPU only. Their weights are int8 and each product's input is quantized per call (MatMulInteger):
     /// on a Core i7-13700H the 4 MeanFlow steps of 53 s of speech took 3.8 to 4.7 s instead of 8.6 s (2026-12-14).
     /// The speech then differs from the float32 DiT's as another take of the same sentence does. WebGPU has no
-    /// kernel for them.
+    /// kernel for them. The default also needs <see cref="OnnxInferenceRuntime.CpuIntegerProductsExact"/>.
     /// </summary>
     public bool? DitInt8 { get; init; }
 
@@ -145,7 +145,7 @@ public sealed class OnnxInferenceRuntime : IDisposable
                 [Path.Combine(dir, "dacvae_encoder.onnx"), Path.Combine(dir, "dacvae_encoder.onnx.data")], $"onnx|{encDevice}"));
         // dit_context.onnx + dit_step_kv.onnx project the conditioning K/V once per request; older exports only
         // have dit_step.onnx, which projects them in every layer of every step.
-        bool int8 = (options.DitInt8 ?? options.Device == OnnxDevice.Cpu)
+        bool int8 = (options.DitInt8 ?? (options.Device == OnnxDevice.Cpu && CpuIntegerProductsExact))
             && File.Exists(Path.Combine(dir, "dit_context_int8.onnx")) && File.Exists(Path.Combine(dir, "dit_step_kv_int8.onnx"));
         if (int8)
         {
@@ -167,6 +167,8 @@ public sealed class OnnxInferenceRuntime : IDisposable
         if ((options.DecoderInt8 ?? options.Device == OnnxDevice.Cpu) && Int8Decoder.Supported && File.Exists(decoderWeights))
         {
             using (var st = new SafeTensorsFile(decoderWeights)) _int8Decoder = new Int8Decoder(st.ReadFloat32);
+            // The ONNX sessions' thread limit holds for the decoder too.
+            if (options.CpuThreads is int threads) _int8Decoder.MaxThreads = threads;
             if (_int8Decoder.HopLength != _hop || _int8Decoder.LatentDim != _latentDim)
             {
                 throw new InvalidDataException(
@@ -183,6 +185,25 @@ public sealed class OnnxInferenceRuntime : IDisposable
     }
 
     public static OnnxInferenceRuntime Load(OnnxRuntimeOptions options) => new(options);
+
+    /// <summary>
+    /// Whether ONNX Runtime's int8 products (MatMulInteger of the int8 DiT graphs) are exact on this CPU. Their
+    /// int8 weights use the full range, and on an x86 CPU without AVX-VNNI or AVX512-VNNI ONNX Runtime multiplies
+    /// with vpmaddubsw, whose 16-bit sums of two products saturate: under Intel SDE as Haswell, a test layer's
+    /// output fell to an SNR of 8 dB (39 dB with VNNI, 2026-12-15). There the float32 DiT is the default. ARM64
+    /// sums in 32 bits.
+    /// </summary>
+    public static bool CpuIntegerProductsExact
+    {
+        get
+        {
+            if (!System.Runtime.Intrinsics.X86.X86Base.IsSupported) return true;
+            if (System.Runtime.Intrinsics.X86.AvxVnni.IsSupported) return true;
+            // AVX512-VNNI: CPUID leaf 7 ECX bit 11, usable when the OS keeps the AVX-512 state (Avx512F).
+            return System.Runtime.Intrinsics.X86.Avx512F.IsSupported
+                && (System.Runtime.Intrinsics.X86.X86Base.CpuId(7, 0).Ecx & (1 << 11)) != 0;
+        }
+    }
 
     /// <summary>WebGPU adapters on this machine (empty when WebGPU is unavailable).</summary>
     public static IReadOnlyList<WebGpuAdapter> ListWebGpuAdapters() => OrtHelpers.ListWebGpuAdapters();

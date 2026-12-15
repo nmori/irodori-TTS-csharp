@@ -304,7 +304,7 @@ internal sealed unsafe class Int8Conv1d
     public static bool Accelerated => SimdKernel != Int8Kernel.Plain;
 
     /// <summary>
-    /// The kernel <see cref="Run(QuantizedRows, float*, bool, bool)"/> uses: the fastest one this CPU reports
+    /// The kernel <see cref="Run(QuantizedRows, float*, bool, bool, ParallelOptions?)"/> uses: the fastest one this CPU reports
     /// (CPUID, through the runtime's <c>IsSupported</c>) that also gave the plain kernel's results to the bit in a
     /// self-test on first use. The environment variable <c>IRODORI_INT8_KERNEL</c> (<c>avxvnni</c>, <c>avx2</c>
     /// or <c>plain</c>) caps it, for diagnosis; it never picks a kernel the CPU lacks.
@@ -420,25 +420,28 @@ internal sealed unsafe class Int8Conv1d
     /// Convolve <paramref name="x"/> into rows <paramref name="dstRow"/>... of <paramref name="dst"/> (rows of
     /// <see cref="OutChannels"/>): <c>dst = conv + bias</c>, or with <paramref name="accumulate"/> <c>dst += conv + bias</c>.
     /// </summary>
-    public void Run(QuantizedRows x, float[] dst, long dstRow, bool accumulate, bool plain = false) =>
-        Run(x, dst, dstRow, accumulate, plain ? Int8Kernel.Plain : SimdKernel);
+    /// <param name="parallel">Limits the threads (<see cref="ParallelOptions.MaxDegreeOfParallelism"/>); null: all cores.</param>
+    public void Run(QuantizedRows x, float[] dst, long dstRow, bool accumulate, bool plain = false, ParallelOptions? parallel = null) =>
+        Run(x, dst, dstRow, accumulate, plain ? Int8Kernel.Plain : SimdKernel, parallel);
 
-    /// <summary><see cref="Run(QuantizedRows, float[], long, bool, bool)"/> with a given kernel (tests).</summary>
-    internal void Run(QuantizedRows x, float[] dst, long dstRow, bool accumulate, Int8Kernel kernel)
+    /// <summary><see cref="Run(QuantizedRows, float[], long, bool, bool, ParallelOptions?)"/> with a given kernel (tests).</summary>
+    internal void Run(QuantizedRows x, float[] dst, long dstRow, bool accumulate, Int8Kernel kernel, ParallelOptions? parallel = null)
     {
         int rows = OutputLength(x.Length);
         if (rows > 0 && (dstRow + rows) * OutChannels > dst.LongLength) throw new ArgumentException("Output buffer too small.");
-        fixed (float* d0 = dst) Run(x, d0 + dstRow * OutChannels, accumulate, kernel);
+        fixed (float* d0 = dst) Run(x, d0 + dstRow * OutChannels, accumulate, kernel, parallel);
     }
 
     /// <summary>
-    /// <see cref="Run(QuantizedRows, float[], long, bool, bool)"/> into memory the caller holds still:
+    /// <see cref="Run(QuantizedRows, float[], long, bool, bool, ParallelOptions?)"/> into memory the caller holds still:
     /// <see cref="OutputLength"/> rows of <see cref="OutChannels"/> floats at <paramref name="dst"/>.
     /// </summary>
-    public void Run(QuantizedRows x, float* dst, bool accumulate, bool plain = false) =>
-        Run(x, dst, accumulate, plain ? Int8Kernel.Plain : SimdKernel);
+    public void Run(QuantizedRows x, float* dst, bool accumulate, bool plain = false, ParallelOptions? parallel = null) =>
+        Run(x, dst, accumulate, plain ? Int8Kernel.Plain : SimdKernel, parallel);
 
-    private void Run(QuantizedRows x, float* dst, bool accumulate, Int8Kernel kernel)
+    private static readonly ParallelOptions AllCores = new();
+
+    private void Run(QuantizedRows x, float* dst, bool accumulate, Int8Kernel kernel, ParallelOptions? parallel)
     {
         if (!IsSupported(kernel)) throw new PlatformNotSupportedException($"This CPU has no {kernel}.");
         if (x.Channels != InChannels) throw new ArgumentException($"Expected {InChannels} input channels, got {x.Channels}.");
@@ -451,10 +454,12 @@ internal sealed unsafe class Int8Conv1d
         // the DiT's layers (i7-13700H, 2026-12-14): more jobs balance better between P- and E-cores. Short inputs
         // (a linear layer over a few hundred rows) are cut into smaller jobs, so that every core gets some.
         int jobRows = 16 * TileRows;
-        while (jobRows > TileRows && (long)((rows + jobRows - 1) / jobRows) * colBlocks < 4L * Environment.ProcessorCount) jobRows -= TileRows;
+        parallel ??= AllCores;
+        int threads = parallel.MaxDegreeOfParallelism > 0 ? Math.Min(parallel.MaxDegreeOfParallelism, Environment.ProcessorCount) : Environment.ProcessorCount;
+        while (jobRows > TileRows && (long)((rows + jobRows - 1) / jobRows) * colBlocks < 4L * threads) jobRows -= TileRows;
         int rowJobs = (rows + jobRows - 1) / jobRows;
         nint dp = (nint)dst;
-        Parallel.For(0, rowJobs * colBlocks, job =>
+        Parallel.For(0, rowJobs * colBlocks, parallel, job =>
         {
             int r0 = job / colBlocks * jobRows, r1 = Math.Min(rows, r0 + jobRows);
             int co0 = job % colBlocks * TileCols;

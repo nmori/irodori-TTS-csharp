@@ -47,6 +47,15 @@ public sealed class Int8Decoder
     public static string KernelDescription =>
         Int8Conv1d.SimdKernelNote is { } note ? $"{Int8Conv1d.SimdKernel} ({note})" : Int8Conv1d.SimdKernel.ToString();
 
+    private ParallelOptions _parallel = new();
+
+    /// <summary>The most threads a decode uses (ONNX Runtime's intra-op thread count, say); 0 or less: all cores.</summary>
+    public int MaxThreads
+    {
+        get => Math.Max(0, _parallel.MaxDegreeOfParallelism);
+        set => _parallel = new ParallelOptions { MaxDegreeOfParallelism = value > 0 ? value : -1 };
+    }
+
     private sealed record Snake(float[] Alpha, float[] InvAlpha);
     private sealed record Unit(Snake Snake1, Int8Conv1d Conv1, Snake Snake2, Int8Conv1d Conv2);
     private sealed record Block(Snake Snake, Int8Conv1d Upsample, int Stride, int OutChannels, int Crop, Unit[] Units);
@@ -183,10 +192,10 @@ public sealed class Int8Decoder
         _q.Reset(_latentDim, frames);
         for (int t = 0; t < frames; t++) _q.SetRow(t, latent.Slice(t * _latentDim, _latentDim));
         Ensure(ref _y, (long)frames * _outProj.OutChannels);
-        _outProj.Run(_q, _y, 0, accumulate: false, Plain);
+        _outProj.Run(_q, _y, 0, accumulate: false, Plain, _parallel);
         QuantizeRows(_y, 0, frames, _outProj.OutChannels, null);
         Ensure(ref _x, (long)frames * _input.OutChannels);
-        _input.Run(_q, _x, 0, accumulate: false, Plain);
+        _input.Run(_q, _x, 0, accumulate: false, Plain, _parallel);
 
         long xRow = 0;
         int length = frames, channels = _input.OutChannels;
@@ -199,7 +208,7 @@ public sealed class Int8Decoder
             QuantizeRows(_x, xRow, length, channels, b.Snake, planes);
             int rows = b.Upsample.OutputLength(length); // n + 1 rows of s * C_out
             Ensure(ref _y, (long)rows * b.Upsample.OutChannels);
-            b.Upsample.Run(_q, _y, 0, accumulate: false, Plain);
+            b.Upsample.Run(_q, _y, 0, accumulate: false, Plain, _parallel);
             (_x, _y) = (_y, _x);
             xRow = b.Crop;
             length *= b.Stride;
@@ -208,9 +217,9 @@ public sealed class Int8Decoder
             foreach (var u in b.Units)
             {
                 QuantizeRows(_x, xRow, length, channels, u.Snake1, planes);
-                u.Conv1.Run(_q, _y, 0, accumulate: false, Plain);
+                u.Conv1.Run(_q, _y, 0, accumulate: false, Plain, _parallel);
                 QuantizeRows(_y, 0, length, channels, u.Snake2, planes);
-                u.Conv2.Run(_q, _x, xRow, accumulate: true, Plain);
+                u.Conv2.Run(_q, _x, xRow, accumulate: true, Plain, _parallel);
             }
         }
         return Output(_x, xRow, length, channels);
@@ -231,7 +240,7 @@ public sealed class Int8Decoder
         {
             nint sp = (nint)(s0 + srcRow * channels);
             // Scratch per worker: the Snake's row, then the rounding's residual.
-            Parallel.For(0, (length + rowsPerJob - 1) / rowsPerJob, () => new float[2 * channels], (job, _, tmp) =>
+            Parallel.For(0, (length + rowsPerJob - 1) / rowsPerJob, _parallel, () => new float[2 * channels], (job, _, tmp) =>
             {
                 int t1 = Math.Min(length, (job + 1) * rowsPerJob);
                 var snaked = tmp.AsSpan(0, channels);
@@ -324,7 +333,7 @@ public sealed class Int8Decoder
         {
             nint sp = (nint)(s0 + srcRow * channels), yp = (nint)y0, wp = (nint)w0;
             int jobs = (length + rowsPerJob - 1) / rowsPerJob;
-            Parallel.For(0, jobs, () => new float[channels], (job, _, tmp) =>
+            Parallel.For(0, jobs, _parallel, () => new float[channels], (job, _, tmp) =>
             {
                 int t1 = Math.Min(length, (job + 1) * rowsPerJob);
                 for (int t = job * rowsPerJob; t < t1; t++)
@@ -335,7 +344,7 @@ public sealed class Int8Decoder
                 }
                 return tmp;
             }, _ => { });
-            Parallel.For(0, jobs, job =>
+            Parallel.For(0, jobs, _parallel, job =>
             {
                 int t1 = Math.Min(length, (job + 1) * rowsPerJob);
                 for (int t = job * rowsPerJob; t < t1; t++)

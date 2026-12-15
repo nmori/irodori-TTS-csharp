@@ -41,7 +41,7 @@ python export_onnx.py --irodori-repo /path/to/Irodori-TTS \
 | `dit_step_kv.onnx` | DiT の 1 ステップ（速度予測）。文脈の K/V を入力に取る |
 | `dacvae_encoder.onnx` / `dacvae_decoder.onnx` | コーデック |
 | `dacvae_decoder_fp16.onnx` | デコーダーの fp16 版（入出力は float32）。WebGPU で使う。`--no-decoder-fp16` で書き出さない |
-| `dit_context_int8.onnx` / `dit_step_kv_int8.onnx` | DiT の int8 版（重みは出力チャンネルごとのスケールで int8、入力は呼び出しごとに量子化）。CPU で使う。fp32 から作る（通常版の fp16 の DiT は fp32 で書き出し直してから量子化）。`--no-dit-int8` で書き出さない |
+| `dit_context_int8.onnx` / `dit_step_kv_int8.onnx` | DiT の int8 版（重みは出力チャンネルごとのスケールで int8、入力は呼び出しごとに量子化）。CPU で使う（AVX-VNNI / AVX512-VNNI がある CPU のみ。AVX2 だけの CPU では ONNX Runtime の int8 の積が飽和しうるため、実行時は fp32 の DiT を選ぶ）。fp32 から作る（通常版の fp16 の DiT は fp32 で書き出し直してから量子化）。`--no-dit-int8` で書き出さない |
 
 ## WebGPU 対策として行っている書き換え
 

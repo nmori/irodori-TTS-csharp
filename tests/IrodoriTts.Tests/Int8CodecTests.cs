@@ -186,6 +186,9 @@ public class Int8CodecTests
         // 19 dB: random weights pass the 8-bit rounding on with less margin than trained ones. A layer taken from the
         // wrong place, or in the wrong layout, leaves nothing in common (about 0 dB).
         Assert.True(snr > 15, $"SNR {snr:F1} dB");
+        // A thread limit (ONNX Runtime's intra-op count) changes how the work is cut, not the result.
+        decoder.MaxThreads = 1;
+        Assert.Equal(got.data<float>().ToArray(), decoder.Decode(latent.contiguous().data<float>().ToArray(), frames));
     }
 
     [Fact]

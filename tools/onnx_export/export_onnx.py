@@ -289,7 +289,9 @@ def main() -> None:
 
     def quantize_int8(src, dst):
         # Dynamic quantization: int8 weights with a scale per output channel, each MatMul's input quantized per
-        # call (MatMulInteger, which runs on AVX-VNNI / AVX512-VNNI). Only products with a weight are quantized;
+        # call (MatMulInteger, which runs on AVX-VNNI / AVX512-VNNI). The weights use the full int8 range: ONNX
+        # Runtime's AVX2 kernel (vpmaddubsw) can saturate on them, so the runtime picks these graphs only on a CPU
+        # with VNNI (OnnxInferenceRuntime.CpuIntegerProductsExact). Only products with a weight are quantized;
         # the attention's products stay float32. The exporter's value_info trips the quantizer's shape inference
         # ("Inferred shape and existing shape differ"), so it is dropped from the copy that is quantized.
         import onnx

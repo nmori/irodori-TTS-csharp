@@ -300,7 +300,9 @@ public static partial class OnnxModelStore
             else copies.Add((f, from));
         }
         long fetch = missing.Sum(f => f.Bytes);
-        long have = missing.Sum(f => File.Exists(Local(downloads, f) + ".partial") ? new FileInfo(Local(downloads, f) + ".partial").Length : 0);
+        // Bytes an interrupted run left: partial downloads, and finished ones that were not checked and moved yet.
+        long Left(string path) => File.Exists(path) ? new FileInfo(path).Length : 0;
+        long have = missing.Sum(f => Math.Min(f.Bytes, Left(Local(downloads, f)) + Left(Local(downloads, f) + ".partial")));
         EnsureFreeSpace(storeDir, fetch - have + copies.Sum(c => c.File.Bytes));
         log($"[onnx] installing ONNX model {version.Repo} {version.ShortCommit}: {fetch / 1048576.0:F0} MB to download" +
             (copies.Count > 0 ? $", {copies.Sum(c => c.File.Bytes) / 1048576.0:F0} MB already here" : ""));
@@ -374,8 +376,10 @@ public static partial class OnnxModelStore
             var info = new FileInfo(path);
             if (!info.Exists || info.Length != file.Bytes) return null;
             string want = (file.Sha256 ? "sha256:" : "git:") + file.Hash;
-            if (hashes is not null) return hashes.TryGetValue(file.Path, out var h) && h == want ? path : null;
-            // The old ZIP installs kept no hashes: hash the file (about 1 GB a second).
+            // The hashes recorded at install rule out the files that differ without reading them; the ones left
+            // are hashed (about 1 GB a second), so that a file damaged since is downloaded rather than copied on.
+            // The old ZIP installs kept no hashes.
+            if (hashes is not null && !(hashes.TryGetValue(file.Path, out var h) && h == want)) return null;
             return await HashAsync(path, file.Sha256, cancellationToken).ConfigureAwait(false) == file.Hash ? path : null;
         }
     }

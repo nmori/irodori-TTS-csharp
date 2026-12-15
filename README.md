@@ -318,7 +318,10 @@ int8 の列は下に書いた調整のあとの 2026-12-15 の値です）。
 - **int8 の DiT**（ONNX、CPU）: `export_onnx.py` が `dit_context_int8.onnx` と `dit_step_kv_int8.onnx` も書き出し（重みは int8、
   入力は呼び出しごとに量子化）、CPU で実行するときはそれを使います（`--onnx-dit-float` / `OnnxRuntimeOptions.DitInt8 = false` で無効。
   WebGPU では使いません）。アテンションの積は fp32 のままです。サンプリングの道筋が変わるので、同じ文の別のテイクのような音声になります。
-  以前に書き出したフォルダでは `export_onnx.py --only dit_context dit_step_kv` で書き出し直すと使えます
+  以前に書き出したフォルダでは `export_onnx.py --only dit_context dit_step_kv` で書き出し直すと使えます。
+  既定で使うのは AVX-VNNI か AVX512-VNNI がある CPU だけです。それがない x86 の CPU では、ONNX Runtime の int8 の積
+  （AVX2 の vpmaddubsw）が 16 ビットで飽和して結果が崩れることがあるため（Intel SDE で Haswell として試した層で SNR 8 dB）、
+  fp32 の DiT を使います（ログに書きます）。TorchSharp の int8 は自前のカーネルなので、AVX2 でも結果は正確です
 - **int8 のデコーダー**（ONNX、CPU）: `export_onnx.py` が `dacvae_decoder_weights.safetensors`（weight norm を適用したデコーダーの
   重み。畳み込みは fp16 で 131 MB）も書き出し、CPU で実行するときは `dacvae_decoder.onnx` の代わりに上と同じ int8 のデコーダーを
   使います（`--onnx-decoder-fp32` / `OnnxRuntimeOptions.DecoderInt8 = false` で無効）。ONNX Runtime の fp32 のデコーダーとの差は

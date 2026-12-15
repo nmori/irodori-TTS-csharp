@@ -290,6 +290,10 @@ internal sealed class TtsBackend(
             DecoderInt8 = flag("onnx-decoder-fp32") ? false : null,
             DitInt8 = flag("onnx-dit-float") ? false : null,
         });
+        if (device == OnnxDevice.Cpu && !flag("onnx-dit-float") && !OnnxInferenceRuntime.CpuIntegerProductsExact)
+        {
+            log("[backend] the int8 DiT needs AVX-VNNI or AVX512-VNNI (ONNX Runtime's AVX2 int8 sums saturate); the DiT runs in fp32");
+        }
         string desc = $"onnx ({device}{(onnx.AdapterDescription is string ad ? ": " + ad : "")}, DiT {onnx.DitPrecision}, decoder {onnx.DecoderPrecision})";
         log($"[load] {desc} done in {loadWatch.Elapsed.TotalSeconds:F1} s: {onnxDir}");
         return new TtsBackend(onnx.Synthesize, onnx, desc, onnx.ModelConfig.IsMeanFlow, supportsSpeakerEmbedding: true)
