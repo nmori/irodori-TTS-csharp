@@ -13,6 +13,7 @@ Usage (log in first with `hf auth login`, or set HF_TOKEN):
     python publish_onnx_hf.py --model-dir D:\\models\\irodori-v4.1-small-mf-onnx \\
         --repo mikasa0231/Irodori-TTS-v4.1-Small-MF-ONNX
     python publish_onnx_hf.py ... --dry-run     # write README.md and LICENSES/ only
+    python publish_onnx_hf.py ... --export-revision 0036ec1   # a folder exported earlier (downloaded from the Hub)
 """
 from __future__ import annotations
 
@@ -238,6 +239,9 @@ def main() -> None:
     ap.add_argument("--source-model", default=None, help="Hugging Face repo of the checkpoint (default: from the flow)")
     ap.add_argument("--verification", default=None,
                     help="Markdown for the card's verification section (verify/score.py --markdown, with how it was measured)")
+    ap.add_argument("--export-revision", default=None,
+                    help="the Irodori-TTS-csharp commit the folder was exported with, for the card (default: this checkout); "
+                         "give it when republishing a folder exported earlier, such as one downloaded from the Hub")
     ap.add_argument("--private", action="store_true", help="create the repository as private")
     ap.add_argument("--dry-run", action="store_true", help="write README.md and LICENSES/ only")
     args = ap.parse_args()
@@ -247,7 +251,7 @@ def main() -> None:
     flow = str(config["model"].get("flow_parameterization", "rf")).lower()
     source = args.source_model or ("Aratako/Irodori-TTS-v4.1-Small-MF" if flow == "meanflow" else "Aratako/Irodori-TTS-v4.1-Small")
     fields = dict(model=source, model_url=f"https://huggingface.co/{source}", repo=args.repo, name=args.repo.split("/")[1],
-                  tool=tool_revision())
+                  tool=f"Irodori-TTS-csharp {args.export_revision}" if args.export_revision else tool_revision())
     # The card's own files are rewritten below: leave them out of the sizes.
     for stale in (model_dir / "README.md",):
         stale.unlink(missing_ok=True)
@@ -260,7 +264,9 @@ def main() -> None:
     licenses = model_dir / "LICENSES"
     licenses.mkdir(exist_ok=True)
     for p in sorted(LICENSES.glob("*.txt")):
-        shutil.copyfile(p, licenses / p.name)
+        # With LF whatever the checkout has (core.autocrlf): the same bytes, so the same hash, from every machine.
+        text = p.read_text(encoding="utf-8").replace("\r\n", "\n")
+        (licenses / p.name).write_text(text, encoding="utf-8", newline="\n")
     (licenses / "README.md").write_text(LICENSE_INDEX.format(**fields), encoding="utf-8", newline="\n")
     files = sorted(model_files(model_dir))
     print(f"[card] {model_dir / 'README.md'}; {len(files)} files, {sum(p.stat().st_size for p in files) / 2**30:.2f} GiB", flush=True)
@@ -273,7 +279,7 @@ def main() -> None:
     api.create_repo(args.repo, repo_type="model", private=args.private, exist_ok=True)
     commit = api.upload_folder(
         repo_id=args.repo, repo_type="model", folder_path=str(model_dir),
-        commit_message=f"ONNX export ({fields['tool']})",
+        commit_message=f"ONNX export ({fields['tool']}), card by {tool_revision()}",
         delete_patterns=["*"],  # the repository becomes exactly the folder
         ignore_patterns=["__pycache__/*", ".cache/*", "*.partial", "*.lock"],
     )
