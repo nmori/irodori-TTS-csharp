@@ -92,6 +92,7 @@ python verify/score.py <作業フォルダ> --markdown <作業フォルダ>/scor
 python publish_onnx_hf.py --model-dir D:\models\irodori-v4.1-small-mf-onnx --repo mikasa0231/Irodori-TTS-v4.1-Small-MF-ONNX
 python publish_onnx_hf.py ... --dry-run   # README.md と LICENSES/ を書くだけ
 python publish_onnx_hf.py ... --verification verification.md   # モデルカードの「検証」の節（測った条件と verify/ の結果）
+python publish_onnx_hf.py ... --export-revision 0036ec1   # 前に書き出したフォルダ（Hub から取得したものなど）のカードを作り直すとき
 ```
 
 - モデルカードのファイルの表と、構成ごとの取得量の表は、フォルダの実際のファイルサイズから作ります。`--verification` を
