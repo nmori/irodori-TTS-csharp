@@ -143,28 +143,20 @@ public sealed class OnnxInferenceRuntime : IDisposable
         _refCache = new ReferenceLatentCache(directory: options.ReferenceCacheDirectory,
             encoderId: ReferenceLatentCache.DescribeEncoder(
                 [Path.Combine(dir, "dacvae_encoder.onnx"), Path.Combine(dir, "dacvae_encoder.onnx.data")], $"onnx|{encDevice}"));
-        // dit_context.onnx + dit_step_kv.onnx project the conditioning K/V once per request; older exports only
-        // have dit_step.onnx, which projects them in every layer of every step.
-        bool int8 = (options.DitInt8 ?? (options.Device == OnnxDevice.Cpu && CpuIntegerProductsExact))
-            && File.Exists(Path.Combine(dir, "dit_context_int8.onnx")) && File.Exists(Path.Combine(dir, "dit_step_kv_int8.onnx"));
-        if (int8)
+        var (dit, decoder) = Choose(options, name => File.Exists(Path.Combine(dir, name)));
+        if (dit.Length == 2)
         {
-            _ditContext = Open("dit_context_int8", options.Device);
-            _dit = Open("dit_step_kv_int8", options.Device);
-        }
-        else if (File.Exists(Path.Combine(dir, "dit_context.onnx")))
-        {
-            _ditContext = Open("dit_context", options.Device);
-            _dit = Open("dit_step_kv", options.Device);
+            _ditContext = Open(dit[0], options.Device);
+            _dit = Open(dit[1], options.Device);
         }
         else
         {
-            _dit = Open("dit_step", options.Device);
+            _dit = Open(dit[0], options.Device);
         }
-        DitPrecision = int8 ? "int8" : json["dit_precision"]?.GetValue<string>() ?? "fp32";
+        DitPrecision = dit[0] == "dit_context_int8" ? "int8" : json["dit_precision"]?.GetValue<string>() ?? "fp32";
         DecodeChunkFrames = options.Device == OnnxDevice.Cpu ? Codec.DacVaeCodec.CpuDecodeChunkFrames : 100;
-        var decoderWeights = Path.Combine(dir, "dacvae_decoder_weights.safetensors");
-        if ((options.DecoderInt8 ?? options.Device == OnnxDevice.Cpu) && Int8Decoder.Supported && File.Exists(decoderWeights))
+        var decoderWeights = Path.Combine(dir, Int8DecoderWeights);
+        if (decoder == Int8DecoderWeights)
         {
             using (var st = new SafeTensorsFile(decoderWeights)) _int8Decoder = new Int8Decoder(st.ReadFloat32);
             // The ONNX sessions' thread limit holds for the decoder too.
@@ -178,13 +170,55 @@ public sealed class OnnxInferenceRuntime : IDisposable
         }
         else
         {
-            bool fp16 = (options.DecoderFp16 ?? options.Device == OnnxDevice.WebGpu) && File.Exists(Path.Combine(dir, "dacvae_decoder_fp16.onnx"));
-            _decoder = Open(fp16 ? "dacvae_decoder_fp16" : "dacvae_decoder", options.Device);
-            DecoderPrecision = fp16 ? "fp16" : "fp32";
+            _decoder = Open(decoder, options.Device);
+            DecoderPrecision = decoder == "dacvae_decoder_fp16" ? "fp16" : "fp32";
         }
     }
 
     public static OnnxInferenceRuntime Load(OnnxRuntimeOptions options) => new(options);
+
+    private const string Int8DecoderWeights = "dacvae_decoder_weights.safetensors";
+
+    /// <summary>The DiT graphs and the decoder a model folder offers in several versions, the preferred first.</summary>
+    private static readonly string[][] DitVersions = [["dit_context_int8", "dit_step_kv_int8"], ["dit_context", "dit_step_kv"], ["dit_step"]];
+    private static readonly string[] DecoderVersions = [Int8DecoderWeights, "dacvae_decoder_fp16", "dacvae_decoder"];
+
+    /// <summary>
+    /// Which DiT graphs (dit_context + dit_step_kv, or the legacy dit_step) and which decoder (the int8 decoder's
+    /// weights, or an ONNX decoder) the runtime opens with <paramref name="options"/>, given the files that exist.
+    /// dit_context.onnx + dit_step_kv.onnx project the conditioning K/V once per request; older exports only have
+    /// dit_step.onnx, which projects them in every layer of every step.
+    /// </summary>
+    private static (string[] Dit, string Decoder) Choose(OnnxRuntimeOptions options, Func<string, bool> exists)
+    {
+        bool int8 = (options.DitInt8 ?? (options.Device == OnnxDevice.Cpu && CpuIntegerProductsExact))
+            && exists("dit_context_int8.onnx") && exists("dit_step_kv_int8.onnx");
+        string[] dit = int8 ? DitVersions[0] : exists("dit_context.onnx") ? DitVersions[1] : DitVersions[2];
+        string decoder =
+            (options.DecoderInt8 ?? options.Device == OnnxDevice.Cpu) && Int8Decoder.Supported && exists(Int8DecoderWeights) ? Int8DecoderWeights
+            : (options.DecoderFp16 ?? options.Device == OnnxDevice.WebGpu) && exists("dacvae_decoder_fp16.onnx") ? "dacvae_decoder_fp16"
+            : "dacvae_decoder";
+        return (dit, decoder);
+    }
+
+    /// <summary>
+    /// The files of a model folder that the runtime reads with <paramref name="options"/> on this machine
+    /// (<see cref="OnnxRuntimeOptions.ModelDirectory"/> is not used): <paramref name="available"/> (paths relative to
+    /// the folder, with '/') without the versions of the DiT and of the decoder it would not open. The rest (the
+    /// encoders, tokenizer, configuration, model card and licenses) is kept whole. The downloadable model is fetched
+    /// this way, so that a CPU does not download the WebGPU graphs and the other way round.
+    /// </summary>
+    public static IReadOnlyList<string> FilesToOpen(OnnxRuntimeOptions options, IEnumerable<string> available)
+    {
+        var files = available.ToList();
+        var set = files.ToHashSet(StringComparer.Ordinal);
+        var (dit, decoder) = Choose(options, set.Contains);
+        var unused = DitVersions.Where(v => v[0] != dit[0]).SelectMany(v => v)
+            .Concat(DecoderVersions.Where(v => v != decoder)).ToList();
+        // name.onnx and its external data name.onnx.data (the int8 decoder's weights are one file).
+        bool Unused(string path) => unused.Any(u => path == u || path == u + ".onnx" || path == u + ".onnx.data");
+        return files.Where(f => !Unused(f)).ToList();
+    }
 
     /// <summary>
     /// Whether ONNX Runtime's int8 products (MatMulInteger of the int8 DiT graphs) are exact on this CPU. Their

@@ -188,6 +188,117 @@ public sealed class OnnxModelStoreTests : IDisposable
         Assert.Contains(states, s => s.State == "downloading" && s.Total == Model().Values.Sum(v => (long)v.Length));
     }
 
+    /// <summary>The model with a second version of the weights, which <see cref="WithoutOther"/> leaves out.</summary>
+    private static readonly byte[] OtherWeights = Bytes(40_000, 5);
+
+    private static Dictionary<string, byte[]> ModelWithOther() => new(Model()) { ["dit_step_other.onnx.data"] = OtherWeights };
+
+    private static IEnumerable<string> WithoutOther(IReadOnlyList<string> files) => files.Where(f => f != "dit_step_other.onnx.data");
+
+    private Task<string> Install(OnnxModelStore.FileSelector select, List<string>? log = null) =>
+        OnnxModelStore.InstallAsync(_root, Repo, "main", null, s => { lock (_root) log?.Add(s); }, CancellationToken.None, select);
+
+    [Fact]
+    public async Task OnlyTheSelectedFilesAreDownloaded()
+    {
+        _hub.Push(ModelWithOther());
+        var log = new List<string>();
+
+        string dir = await Install(WithoutOther, log);
+
+        Assert.Equal(Weights, File.ReadAllBytes(Path.Combine(dir, "dit_step.onnx.data")));
+        Assert.False(File.Exists(Path.Combine(dir, "dit_step_other.onnx.data")));
+        Assert.Equal(0, _hub.FileRequests("dit_step_other.onnx.data"));
+        Assert.Contains(log, l => l.Contains("left out"));
+        // Found for the same selection (and without one), not for one that needs the file left out.
+        Assert.Equal(dir, OnnxModelStore.FindInstalled(_root, Repo, "main", WithoutOther));
+        Assert.Equal(dir, OnnxModelStore.FindInstalled(_root, Repo, "main"));
+        Assert.Null(OnnxModelStore.FindInstalled(_root, Repo, "main", files => files));
+    }
+
+    [Fact]
+    public async Task TheConfigurationIsInstalledWhateverTheSelection()
+    {
+        _hub.Push(Model());
+
+        string dir = await Install(files => files.Where(f => f.EndsWith(".data", StringComparison.Ordinal)));
+
+        Assert.True(File.Exists(Path.Combine(dir, "irodori_onnx.json")));
+        Assert.False(File.Exists(Path.Combine(dir, "tokenizer", "tokenizer.json")));
+    }
+
+    [Fact]
+    public async Task ASelectionThatNeedsMoreAddsTheMissingFilesInPlace()
+    {
+        _hub.Push(ModelWithOther());
+        string first = await Install(WithoutOther);
+        var before = File.GetLastWriteTimeUtc(Path.Combine(first, "dit_step.onnx.data"));
+        lock (_hub.Requests) _hub.Requests.Clear();
+
+        string dir = await Install(files => files);
+
+        Assert.Equal(first, dir);
+        Assert.Equal(OtherWeights, File.ReadAllBytes(Path.Combine(dir, "dit_step_other.onnx.data")));
+        Assert.Equal(1, _hub.FileRequests("dit_step_other.onnx.data"));
+        Assert.Equal(0, _hub.FileRequests("dit_step.onnx.data"));
+        Assert.Equal(before, File.GetLastWriteTimeUtc(Path.Combine(dir, "dit_step.onnx.data")));
+        Assert.Equal(dir, OnnxModelStore.FindInstalled(_root, Repo, "main", files => files));
+        Assert.False(Directory.Exists(dir[..dir.LastIndexOf(Path.DirectorySeparatorChar)] + ".download"));
+    }
+
+    [Fact]
+    public async Task AVersionWhoseFileListCannotBeReadDoesNotPassForWholeAndIsRepaired()
+    {
+        _hub.Push(ModelWithOther());
+        string first = await Install(WithoutOther);
+        string list = Path.Combine(Path.GetDirectoryName(first)!, ".files.json");
+        File.WriteAllText(list, "{\"irodori_onnx.json\":");  // as half written
+
+        Assert.Null(OnnxModelStore.FindInstalled(_root, Repo, "main", WithoutOther));
+        Assert.Equal(first, OnnxModelStore.FindInstalled(_root, Repo, "main"));
+
+        string dir = await Install(files => files);
+
+        Assert.Equal(first, dir);
+        Assert.Equal(dir, OnnxModelStore.FindInstalled(_root, Repo, "main", files => files));
+        Assert.False(File.Exists(list + ".tmp"));
+    }
+
+    [Fact]
+    public async Task AnInstallWithTheSameSelectionRepairsAFileListThatCannotBeRead()
+    {
+        _hub.Push(ModelWithOther());
+        string first = await Install(WithoutOther);
+        string list = Path.Combine(Path.GetDirectoryName(first)!, ".files.json");
+        File.WriteAllText(list, "{\"irodori_onnx.json\":");  // as half written
+        lock (_hub.Requests) _hub.Requests.Clear();
+
+        string dir = await Install(WithoutOther);
+
+        Assert.Equal(first, dir);
+        Assert.Equal(dir, OnnxModelStore.FindInstalled(_root, Repo, "main", WithoutOther));
+        Assert.Equal(0, _hub.FileRequests("dit_step.onnx.data"));
+        Assert.Equal(0, _hub.FileRequests("dit_step_other.onnx.data"));
+    }
+
+    [Fact]
+    public async Task ANewCommitReusesTheSelectedFilesOfTheInstalledOne()
+    {
+        _hub.Push(ModelWithOther());
+        await Install(WithoutOther);
+        var files = ModelWithOther();
+        files["tokenizer/tokenizer.json"] = Encoding.UTF8.GetBytes("{\"tok\":3}");
+        string second = _hub.Push(files);
+        lock (_hub.Requests) _hub.Requests.Clear();
+
+        string dir = await Install(WithoutOther);
+
+        Assert.Equal(Path.Combine(_root, StoreId, second, Folder), dir);
+        Assert.Equal(0, _hub.FileRequests("dit_step.onnx.data"));
+        Assert.Equal(0, _hub.FileRequests("dit_step_other.onnx.data"));
+        Assert.Equal(1, _hub.FileRequests("tokenizer.json"));
+    }
+
     [Fact]
     public async Task AlreadyInstalledCommitIsNotDownloadedAgain()
     {

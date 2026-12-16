@@ -41,6 +41,7 @@ python export_onnx.py --irodori-repo /path/to/Irodori-TTS \
 | `dit_step_kv.onnx` | DiT の 1 ステップ（速度予測）。文脈の K/V を入力に取る |
 | `dacvae_encoder.onnx` / `dacvae_decoder.onnx` | コーデック |
 | `dacvae_decoder_fp16.onnx` | デコーダーの fp16 版（入出力は float32）。WebGPU で使う。`--no-decoder-fp16` で書き出さない |
+| `dacvae_decoder_weights.safetensors` | デコーダーの重み（weight norm を適用、畳み込みは fp16 で 131 MB）。ONNX のグラフではなく、CPU でランタイム自身の int8 デコーダー（`IrodoriTts.Codec.Int8Decoder`、AVX2 が要る）が読む。`--no-decoder-int8` で書き出さない |
 | `dit_context_int8.onnx` / `dit_step_kv_int8.onnx` | DiT の int8 版（重みは出力チャンネルごとのスケールで int8、入力は呼び出しごとに量子化）。CPU で使う（AVX-VNNI / AVX512-VNNI がある CPU のみ。AVX2 だけの CPU では ONNX Runtime の int8 の積が飽和しうるため、実行時は fp32 の DiT を選ぶ）。fp32 から作る（通常版の fp16 の DiT は fp32 で書き出し直してから量子化）。`--no-dit-int8` で書き出さない |
 
 ## WebGPU 対策として行っている書き換え
@@ -59,6 +60,29 @@ ONNX Runtime 1.30 + WebGPU EP 0.4.0 では、次の状況でエラーメッセ�
   書き出し時に元の転置畳み込みとの差を `[check]` で表示します
 - デコーダーの Snake 活性化の `sin(...)**2` は `s * s` で書き出す（WGSL の `pow` は負の底で未定義）
 
+デコーダーは、CPU では int8 デコーダー（`dacvae_decoder_weights.safetensors`）、WebGPU では `dacvae_decoder_fp16.onnx`、
+AVX2 のない CPU と `--onnx-decoder-fp32` では `dacvae_decoder.onnx` を使います。サーバーが自動で取得するときは、
+このうち使うものだけを取得します（`OnnxInferenceRuntime.FilesToOpen`）。
+
+## 検証（verify/）
+
+書き出したフォルダ（または公開したリポジトリを取得したもの）を、元の PyTorch のモデルと比べます。16 文 × 2 シード
+（参照音声あり・なし、キャプションあり・なしを順に割り当て）を、同じ初期ノイズで合成します。
+
+```bash
+# 1. PyTorch（CPU, fp32）で参照を作る。別のシードの版（torch_alt）も作り、同じ文の別テイクとの差の目安にする
+python verify/make_reference.py --irodori-repo <Irodori-TTS> --checkpoint <model.safetensors> --codec <weights.pth> \
+    --voices <女声4.wav と 男声1.wav のあるフォルダ> --out <作業フォルダ>
+# 2. ONNX の各構成（fp32 / int8 の DiT / int8・fp16 のデコーダー / CPU と WebGPU の既定）で合成する
+dotnet run --project ../parity/ParityCheck -c Release -- onnx <ONNX のフォルダ> <作業フォルダ>
+# 3. 尺の差、SNR、log-mel の差、ASR（TKU410410103/hubert-large-japanese-asr、ひらがな）の CER を出す
+python verify/score.py <作業フォルダ> --markdown <作業フォルダ>/score.md
+```
+
+初期ノイズは、PyTorch と同じ `torch.Generator("cpu").manual_seed(seed)` からの `randn` を TorchSharp で作って
+ランタイムに渡します（`OnnxRuntimeOptions.NoiseGenerator`）。CER は、読みと認識結果の両方で、同じ音の書き分け
+（は／わ、へ／え、を／お、ぢ／じ、づ／ず）をそろえてから数えます。
+
 ## 配布（publish_onnx_hf.py）
 
 書き出したフォルダを、サーバーが取得する Hugging Face のモデルリポジトリとして公開します（`hf auth login` でログインしておくか、
@@ -67,11 +91,15 @@ ONNX Runtime 1.30 + WebGPU EP 0.4.0 では、次の状況でエラーメッセ�
 ```bash
 python publish_onnx_hf.py --model-dir D:\models\irodori-v4.1-small-mf-onnx --repo mikasa0231/Irodori-TTS-v4.1-Small-MF-ONNX
 python publish_onnx_hf.py ... --dry-run   # README.md と LICENSES/ を書くだけ
+python publish_onnx_hf.py ... --verification verification.md   # モデルカードの「検証」の節（測った条件と verify/ の結果）
 ```
 
+- モデルカードのファイルの表と、構成ごとの取得量の表は、フォルダの実際のファイルサイズから作ります。`--verification` を
+  渡さないと、「検証」の節は「まだ測っていません」になります
 - フォルダに `README.md`（モデルカード: 中身、元のモデル、ライセンス、倫理上の制限）と `LICENSES/`（`licenses/` のライセンス本文と
   一覧）を書き、フォルダ全体を 1 つのコミットとしてアップロードします。フォルダにないファイルは同じコミットでリポジトリから消します
 - サーバー（`OnnxModelStore`）は `main` をコミットに解決して、そのコミットのファイルを取得します。ファイルごとに Hub の示す
-  ハッシュを確かめ、手元の版と同じファイルは複写するので、更新では変わったファイルだけが届きます
+  ハッシュを確かめ、手元の版と同じファイルは複写するので、更新では変わったファイルだけが届きます。取得するのは、その PC の
+  デバイスとオプションで使うファイルだけです
 - ライセンス: MIT（Aratako: Irodori-TTS と Semantic-DACVAE、SB Intuitions: modernbert-ja-310m）と Apache-2.0（Meta: DACVAE）。
   再配布の条件（ライセンス本文と著作権表示を添える、Apache-2.0 の部分は変更点を示す）は、`LICENSES/` とモデルカードで満たします

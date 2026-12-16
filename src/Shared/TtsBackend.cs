@@ -87,10 +87,14 @@ internal sealed class TtsBackend(
             bool discrete = OnnxInferenceRuntime.HasDiscreteWebGpu();
             if (flag("onnx-auto") || (discrete && !cuda && !LibTorchRuntime.HasNvidiaDriver))
             {
-                var device = discrete ? OnnxDevice.WebGpu : OnnxDevice.Cpu;
+                // --onnx-device wins over the detection, as in the load below: the files picked are the ones it opens.
+                var device = option("onnx-device") is string chosen
+                    ? (chosen.Equals("cpu", StringComparison.OrdinalIgnoreCase) ? OnnxDevice.Cpu : OnnxDevice.WebGpu)
+                    : discrete ? OnnxDevice.WebGpu : OnnxDevice.Cpu;
                 string repo = option("onnx-repo") ?? Environment.GetEnvironmentVariable("IRODORI_ONNX_REPO") ?? OnnxModelStore.DefaultRepo;
                 string revision = option("onnx-revision") ?? Environment.GetEnvironmentVariable("IRODORI_ONNX_REVISION") ?? OnnxModelStore.DefaultRevision;
-                if (OnnxModelStore.FindInstalled(store, repo, revision) is string installed)
+                var files = OnnxFiles(device, option, flag);
+                if (OnnxModelStore.FindInstalled(store, repo, revision, files) is string installed)
                 {
                     onnxDir = installed;
                     backend = "onnx";
@@ -99,7 +103,7 @@ internal sealed class TtsBackend(
                 }
                 if (!flag("no-onnx-download"))
                 {
-                    onnxAuto = new OnnxAutoPlan(store, repo, revision, device);
+                    onnxAuto = new OnnxAutoPlan(store, repo, revision, device, files);
                 }
             }
         }
@@ -280,16 +284,7 @@ internal sealed class TtsBackend(
         Action<string> log, OnnxAutoPlan? onnxAuto = null)
     {
         var loadWatch = System.Diagnostics.Stopwatch.StartNew();
-        var onnx = OnnxInferenceRuntime.Load(new OnnxRuntimeOptions
-        {
-            ModelDirectory = onnxDir,
-            Device = device,
-            EncoderDevice = flag("onnx-encoders-on-cpu") ? OnnxDevice.Cpu : null,
-            WebGpuPowerPreference = option("webgpu-power") ?? "high-performance",
-            DecoderFp16 = flag("onnx-decoder-fp32") ? false : null,
-            DecoderInt8 = flag("onnx-decoder-fp32") ? false : null,
-            DitInt8 = flag("onnx-dit-float") ? false : null,
-        });
+        var onnx = OnnxInferenceRuntime.Load(OnnxOptions(onnxDir, device, option, flag));
         if (device == OnnxDevice.Cpu && !flag("onnx-dit-float") && !OnnxInferenceRuntime.CpuIntegerProductsExact)
         {
             log("[backend] the int8 DiT needs AVX-VNNI or AVX512-VNNI (ONNX Runtime's AVX2 int8 sums saturate); the DiT runs in fp32");
@@ -303,6 +298,25 @@ internal sealed class TtsBackend(
             PrepareReferenceAction = onnx.PrepareReference,
         };
     }
+
+    /// <summary>The ONNX runtime's options from the command line.</summary>
+    private static OnnxRuntimeOptions OnnxOptions(string onnxDir, OnnxDevice device, Func<string, string?> option, Func<string, bool> flag) => new()
+    {
+        ModelDirectory = onnxDir,
+        Device = device,
+        EncoderDevice = flag("onnx-encoders-on-cpu") ? OnnxDevice.Cpu : null,
+        WebGpuPowerPreference = option("webgpu-power") ?? "high-performance",
+        DecoderFp16 = flag("onnx-decoder-fp32") ? false : null,
+        DecoderInt8 = flag("onnx-decoder-fp32") ? false : null,
+        DitInt8 = flag("onnx-dit-float") ? false : null,
+    };
+
+    /// <summary>
+    /// The files of the downloadable model that <see cref="LoadOnnx"/> opens with these options on this machine:
+    /// what the store downloads (a CPU does not need the WebGPU graphs, and the other way round).
+    /// </summary>
+    private static OnnxModelStore.FileSelector OnnxFiles(OnnxDevice device, Func<string, string?> option, Func<string, bool> flag) =>
+        files => OnnxInferenceRuntime.FilesToOpen(OnnxOptions("", device, option, flag), files);
 
     /// <summary>
     /// Download progress as whole lines every 10% (or 100 MB) instead of a "\r" status line updated per
@@ -339,4 +353,5 @@ internal sealed record TorchLoadPlan(string Checkpoint, string CodecWeights, str
         GpuMemory.EstimateWeightBytes(Checkpoint, InferenceRuntime.ResolveDType(precision ?? Precision, TorchSharp.torch.device(ModelDevice)));
 }
 
-internal sealed record OnnxAutoPlan(string Root, string Repo, string Revision, OnnxDevice Device);
+/// <param name="Files">The files of the model to download: the ones the engine opens with this device and options.</param>
+internal sealed record OnnxAutoPlan(string Root, string Repo, string Revision, OnnxDevice Device, OnnxModelStore.FileSelector Files);

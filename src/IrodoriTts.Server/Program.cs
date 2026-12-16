@@ -384,7 +384,7 @@ async Task UpdateOnnxAsync(OnnxAutoPlan plan, Task warmup, bool warm, Cancellati
     try
     {
         string dir = await OnnxModelStore.InstallAsync(plan.Root, plan.Repo, plan.Revision,
-            s => onnxStatus.Value = s, Console.WriteLine, cancellationToken);
+            s => onnxStatus.Value = s, Console.WriteLine, cancellationToken, plan.Files);
         var current = ((BackendEngine)engine!.Current).Backend;
         if (current.OnnxDirectory is string inUse && string.Equals(inUse, Path.GetFullPath(dir), StringComparison.OrdinalIgnoreCase))
         {
