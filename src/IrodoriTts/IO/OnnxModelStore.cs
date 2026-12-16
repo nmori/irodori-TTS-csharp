@@ -312,7 +312,9 @@ public static partial class OnnxModelStore
         string lockPath = Path.Combine(storeDir, ".lock");
         System.IO.Directory.CreateDirectory(storeDir);
         var files = Selected(version.Files, select);
-        bool Whole(string folder) => files.All(f => File.Exists(Path.Combine(folder, f.Path.Replace('/', Path.DirectorySeparatorChar))));
+        // Whole: the files are there, and so is a readable list of them, or FindInstalled would not take the version.
+        bool Whole(string folder) => files.All(f => File.Exists(Path.Combine(folder, f.Path.Replace('/', Path.DirectorySeparatorChar))))
+            && MissingFiles(versionDir, folder, _ => []) is not null;
         if (ModelFolder(versionDir) is string ready && Whole(ready))
         {
             // Installed: tidy up only if no other process is changing the store (it tidies up itself when done),

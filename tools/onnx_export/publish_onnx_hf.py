@@ -161,6 +161,7 @@ GROUPS = [
     (["dit_context", "dit_step_kv"], "DiT: 文脈の K/V（リクエストごとに 1 回）と 1 ステップ", "WebGPU、AVX-VNNI のない CPU、`--onnx-dit-float`", "{dit}"),
     (["dit_context_int8", "dit_step_kv_int8"], "同じ DiT の int8 版", "AVX-VNNI / AVX512-VNNI のある CPU（既定）",
      "重みは出力チャンネルごとの int8、入力は呼び出しごとに量子化（アテンションの積は fp32）"),
+    (["dit_step"], "旧形式の DiT（1 グラフ、`--legacy-dit-step` で書き出したとき）", "`dit_context.onnx` のないフォルダーだけ（あれば取得しません）", "{dit}"),
     (["dacvae_decoder_weights.safetensors"], "デコーダーの重み（weight norm 適用済み）。ランタイムの int8 デコーダーが読む", "AVX2 のある CPU（既定）",
      "畳み込みは fp16 で保存、計算は int8"),
     (["dacvae_decoder_fp16"], "コーデックのデコーダー（潜在 → 波形）の fp16 版", "WebGPU（既定）", "fp16（入出力は fp32）"),

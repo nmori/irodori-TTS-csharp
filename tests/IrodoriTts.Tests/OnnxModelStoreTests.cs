@@ -265,6 +265,23 @@ public sealed class OnnxModelStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task AnInstallWithTheSameSelectionRepairsAFileListThatCannotBeRead()
+    {
+        _hub.Push(ModelWithOther());
+        string first = await Install(WithoutOther);
+        string list = Path.Combine(Path.GetDirectoryName(first)!, ".files.json");
+        File.WriteAllText(list, "{\"irodori_onnx.json\":");  // as half written
+        lock (_hub.Requests) _hub.Requests.Clear();
+
+        string dir = await Install(WithoutOther);
+
+        Assert.Equal(first, dir);
+        Assert.Equal(dir, OnnxModelStore.FindInstalled(_root, Repo, "main", WithoutOther));
+        Assert.Equal(0, _hub.FileRequests("dit_step.onnx.data"));
+        Assert.Equal(0, _hub.FileRequests("dit_step_other.onnx.data"));
+    }
+
+    [Fact]
     public async Task ANewCommitReusesTheSelectedFilesOfTheInstalledOne()
     {
         _hub.Push(ModelWithOther());

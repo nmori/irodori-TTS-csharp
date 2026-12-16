@@ -9,7 +9,8 @@ For each folder of WAVs in the work dir (torch, torch_alt and one per ONNX setti
   - log-mel distance: mean absolute difference of the log-mel spectrograms (dB), against PyTorch's, over the bins
     within 60 dB of the reference's maximum (main) and over all bins. torch_alt (the same case with another seed)
     is another take of the sentence: its timing differs, so it is far apart frame by frame
-  - CER of an ASR transcript (hiragana) against the sentence's reading
+  - CER of an ASR transcript (hiragana) against the sentence's reading. In the reading, a particle written <は> or
+    <へ> also matches わ / え; elsewhere は and へ count as written
 """
 from __future__ import annotations
 
@@ -25,8 +26,11 @@ import soundfile as sf
 import torch
 import torchaudio
 
-# Spellings that sound the same, folded on both sides before the CER.
-FOLD = str.maketrans({"は": "わ", "へ": "え", "を": "お", "ぢ": "じ", "づ": "ず"})
+# Spellings that always sound the same, folded on both sides before the CER (を is only ever the particle).
+FOLD = str.maketrans({"を": "お", "ぢ": "じ", "づ": "ず"})
+# Particles, marked <は> / <へ> in the reading: either spelling is right there, and only there.
+PARTICLE = re.compile(r"<([はへ])>")
+SOUNDS = {"は": "わ", "へ": "え"}
 
 
 def kana(text: str) -> str:
@@ -34,12 +38,23 @@ def kana(text: str) -> str:
     return "".join(ch for ch in text if "ぁ" <= ch <= "ゖ").translate(FOLD)
 
 
-def edit_distance(a: str, b: str) -> int:
+def reading(text: str) -> list[set[str]]:
+    """The reading as what each character may be heard as."""
+    out = []
+    for i, part in enumerate(PARTICLE.split(text)):
+        if i % 2:
+            out.append({part, SOUNDS[part]})
+        else:
+            out += [{ch} for ch in kana(part)]
+    return out
+
+
+def edit_distance(a: list[set[str]], b: str) -> int:
     prev = list(range(len(b) + 1))
     for i, ca in enumerate(a, 1):
         cur = [i]
         for j, cb in enumerate(b, 1):
-            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (cb not in ca)))
         prev = cur
     return prev[-1]
 
@@ -114,10 +129,11 @@ def main() -> None:
             x, _ = load(folder, c["id"])
             ref = torch_audio[c["id"]][0]
             hyp = asr(x, sr)
-            e = edit_distance(kana(c["reading"]), kana(hyp))
+            ref_reading = reading(c["reading"])
+            e = edit_distance(ref_reading, kana(hyp))
             errors += e
-            chars += len(kana(c["reading"]))
-            cers.append(e / len(kana(c["reading"])))
+            chars += len(ref_reading)
+            cers.append(e / len(ref_reading))
             if folder != "torch":
                 snrs.append(snr_db(ref, x))
                 dists.append(logmel_distance(logmel, ref, x, top_db=60))

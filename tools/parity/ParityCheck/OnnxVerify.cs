@@ -25,6 +25,9 @@ static class OnnxVerify
 
     public static void Run(string onnxDir, string workDir, string[] only)
     {
+        // The runtime writes its log (the duration read below) in the current culture: with this one, 123.4 not 123,4.
+        System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
+        System.Globalization.CultureInfo.DefaultThreadCurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
         var cases = JsonNode.Parse(File.ReadAllText(Path.Combine(workDir, "cases.json")))!.AsArray();
         Console.WriteLine($"CPU integer products exact: {OnnxInferenceRuntime.CpuIntegerProductsExact}");
         foreach (var s in Settings.Where(s => only.Length == 0 || only.Contains(s.Name)))
