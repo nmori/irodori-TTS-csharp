@@ -393,12 +393,12 @@ public static class ServerApp
         if (o.Voicevox is not null) Voicevox.VoicevoxApi.UseCors(app);
 
         // Bearer auth when an API key is configured: /v1/*, and with --voicevox the VOICEVOX ENGINE API too (everything
-        // but the studio page and /health).
+        // but the studio page, the settings page and /health; the pages' own calls need the key).
         app.Use(async (ctx, next) =>
         {
             var path = ctx.Request.Path;
             bool needsKey = path.StartsWithSegments("/v1")
-                || (o.Voicevox is not null && path != "/" && !path.StartsWithSegments("/health"));
+                || (o.Voicevox is not null && path != "/" && path != "/setting" && !path.StartsWithSegments("/health"));
             if (o.ApiKey is not null && needsKey)
             {
                 var auth = ctx.Request.Headers.Authorization.ToString();

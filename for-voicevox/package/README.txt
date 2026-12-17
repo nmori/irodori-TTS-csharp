@@ -15,6 +15,14 @@ https://github.com/nmori/irodori-TTS-csharp
 - GPU を使うには、VOICEVOX の「設定 → オプション → エンジン」で、エンジンに Irodori-TTS を選び、エンジンモードを GPU にします。
   NVIDIA の GPU では、初回に CUDA 版の LibTorch（約 2.7 GB）を取得します。
 
+設定
+- 「ヘルプ → Irodori-TTS → 利用規約」の先頭の「エンジンの設定を開く」で、設定画面がブラウザーで開きます
+  （「エンジン → マルチエンジンの管理」の Irodori-TTS の URL からも開けます）。
+- 音の品質（速さ優先 / 標準 / 品質優先）は次の合成から変わります。
+- GPU の種類（自動 / NVIDIA / WebGPU）、計算の精度、CPU モードの v4 のモデルは、VOICEVOX の
+  「エンジン → Irodori-TTS → 再起動」のあとに反映されます。
+- 設定は %LOCALAPPDATA%\IrodoriTts\voicevox-settings.json に保存します（エンジンを更新しても残ります）。
+
 声（キャラクター）
 - 声は %LOCALAPPDATA%\IrodoriTts\voicevox-voices にあります（環境変数 IRODORI_TTS_CACHE を設定したときはその下）。
   初回の起動時に、このフォルダの voices\ にあるプリセットの声を写します。

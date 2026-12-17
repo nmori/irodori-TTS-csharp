@@ -25,6 +25,22 @@ if (voicevox)
         opts["model-device"] = ["cpu"];
     }
 }
+// The engine's settings (its settings page, GET /setting): the quality applies to each synthesis, the rest to the
+// options the model loads with, here before it loads.
+IrodoriTts.Server.Voicevox.VoicevoxSettingsStore? voicevoxSettings = null;
+List<string> voicevoxNotes = [];
+var discreteWebGpuOnce = new Lazy<bool>(HasDiscreteWebGpu);
+if (voicevox)
+{
+    voicevoxSettings = new(Path.Combine(VoicevoxDataDir(), "voicevox-settings.json"));
+    if (voicevoxSettings.LoadError is string loadError) Console.WriteLine($"[voicevox] {loadError}");
+    bool useGpu = opts.ContainsKey("use_gpu");
+    bool discreteWebGpu = useGpu && discreteWebGpuOnce.Value;
+    voicevoxNotes = IrodoriTts.Server.Voicevox.VoicevoxStartup.Apply(opts, voicevoxSettings.Running, useGpu,
+        LibTorchRuntime.HasNvidiaDriver, discreteWebGpu, Environment.GetEnvironmentVariable);
+    Console.WriteLine($"[voicevox] settings {voicevoxSettings.Running.ToJson().ToJsonString()} ({voicevoxSettings.FilePath})");
+    foreach (var note in voicevoxNotes) Console.WriteLine($"[voicevox] {note}");
+}
 string Opt(string key, string env, string fallback) =>
     Args.Str(opts, key) ?? Environment.GetEnvironmentVariable(env) ?? fallback;
 
@@ -263,6 +279,10 @@ try
         {
             EngineVersion = EngineVersion(),
             SupportedDevices = SupportedDevices,
+            Settings = voicevoxSettings!,
+            UseGpu = opts.ContainsKey("use_gpu"),
+            HasDiscreteWebGpu = () => discreteWebGpuOnce.Value,
+            StartupNotes = voicevoxNotes,
         } : null,
     }, served);
     app.Lifetime.ApplicationStopping.Register(stopping.Cancel);
@@ -333,9 +353,7 @@ static bool PortIsFree(string host, int port)
 // Created on first start with the preset voices shipped in the package.
 static string VoicevoxVoicesDir()
 {
-    string root = Environment.GetEnvironmentVariable("IRODORI_TTS_CACHE") is { Length: > 0 } cache ? cache
-        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IrodoriTts");
-    string dir = Path.Combine(root, "voicevox-voices");
+    string dir = Path.Combine(VoicevoxDataDir(), "voicevox-voices");
     if (!Directory.Exists(dir))
     {
         Directory.CreateDirectory(dir);
@@ -348,6 +366,23 @@ static string VoicevoxVoicesDir()
     return dir;
 }
 
+// Where the VOICEVOX engine keeps its voices and settings: %IRODORI_TTS_CACHE%, else %LOCALAPPDATA%\IrodoriTts.
+static string VoicevoxDataDir() =>
+    Environment.GetEnvironmentVariable("IRODORI_TTS_CACHE") is { Length: > 0 } cache ? cache
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IrodoriTts");
+
+static bool HasDiscreteWebGpu()
+{
+    try
+    {
+        return IrodoriTts.Onnx.OnnxInferenceRuntime.HasDiscreteWebGpu();
+    }
+    catch (Exception)
+    {
+        return false;
+    }
+}
+
 static string EngineVersion()
 {
     var v = typeof(ServerApp).Assembly.GetName().Version ?? new Version(0, 0, 0);
@@ -358,14 +393,7 @@ static string EngineVersion()
 // GPU mode runs through ONNX Runtime + WebGPU (D3D12).
 static System.Text.Json.Nodes.JsonObject SupportedDevices()
 {
-    bool discrete = false;
-    try
-    {
-        discrete = IrodoriTts.Onnx.OnnxInferenceRuntime.HasDiscreteWebGpu();
-    }
-    catch (Exception)
-    {
-    }
+    bool discrete = HasDiscreteWebGpu();
     return new() { ["cpu"] = true, ["cuda"] = LibTorchRuntime.HasNvidiaDriver, ["dml"] = discrete && !LibTorchRuntime.HasNvidiaDriver };
 }
 

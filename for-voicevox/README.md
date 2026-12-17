@@ -49,6 +49,34 @@ pwsh for-voicevox\build-vvpp.ps1        # → out\voicevox\Irodori-TTS-<版>.vvp
   CPU では v4 か v5 高速がおすすめです
 - 同じ文・同じスタイルなら同じ音声になります（シードを文とスタイルから決めています）。別の読み方を試したいときは、文を少し変えてください
 
+## エンジンの設定
+
+VOICEVOX のメニューには、エンジンが自分の項目を足す仕組みがありません。そこで、エンジンの設定画面（ブラウザーで開くページ）への
+リンクを、VOICEVOX の次の 2 か所に出しています（どちらもエンジンが実際に使っているポートを指します）。
+
+- 「ヘルプ → Irodori-TTS → 利用規約」の先頭の「エンジンの設定を開く」
+- 「エンジン → マルチエンジンの管理」で Irodori-TTS を選んだときの URL
+
+直接開くときは `http://127.0.0.1:50121/setting` です（VOICEVOX が別のポートで起動したときはそのポート）。
+
+| 設定 | 選べるもの | 反映 |
+| --- | --- | --- |
+| 音の品質 | 速さ優先 / 標準 / 品質優先（ステップ数。通常のモデルは 20 / 40 / 64、MeanFlow 版は 2 / 4 / 8） | 次の合成から |
+| GPU の種類（GPU モード） | 自動 / NVIDIA（CUDA）/ WebGPU（ONNX 版のモデル。v4 のみ GPU） | エンジンの再起動後 |
+| 計算の精度（GPU モードの CUDA） | 自動（bf16）/ bf16 / fp32 | エンジンの再起動後 |
+| CPU モードの v4 | MeanFlow 版（v4.1-Small-MF、速い）/ 通常版（v4.1-Small） | エンジンの再起動後 |
+
+- **CPU と GPU の切り替えは VOICEVOX の設定**です（「設定 → オプション → エンジン」のエンジンモード）。設定画面には今のモードを表示し、
+  GPU モードで使う設定と CPU モードで使う設定を分けて持ちます。PC にない GPU の種類は選べません
+- 「再起動後」の設定を変えると、画面に「再起動が必要」と出ます。VOICEVOX の「エンジン → 再起動」（エンジンが複数あるときは
+  「エンジン → Irodori-TTS → 再起動」）で反映されます
+- 起動オプションや環境変数（`--model-device`、`--model-precision`、`IRODORI_HF_CHECKPOINT` など）で指定したものは、設定より優先します。
+  そのときは、設定を使わなかったことを画面に出します
+- 設定は `%LOCALAPPDATA%\IrodoriTts\voicevox-settings.json`（`IRODORI_TTS_CACHE` があればその下）に保存します。声フォルダと同じく、
+  エンジンを更新しても残ります。読めないときは既定の設定で起動し、そのことを画面に出します
+- 設定の読み書きは `GET` / `POST /setting/values`（JSON）です。`POST` は `Content-Type: application/json` だけを受け付けます
+  （ほかのサイトのページがフォームで送れないように）。`--api-key` を設定したときは、ページは開けますが、値の読み書きにはキーが要ります
+
 ## 声（キャラクター）
 
 - 声は `%LOCALAPPDATA%\IrodoriTts\voicevox-voices`（環境変数 `IRODORI_TTS_CACHE` があれば `%IRODORI_TTS_CACHE%\voicevox-voices`）にあります。
@@ -74,6 +102,7 @@ VOICEVOX のエディタが呼ぶ API のうち、トーク（読み上げ）に
 | `POST /mora_data`・`/mora_length`・`/mora_pitch` | 受け取ったアクセント句をそのまま返します |
 | `POST /synthesis`・`/cancellable_synthesis`・`/multi_synthesis` | 合成（WAV / ZIP） |
 | `POST /connect_waves` | WAV をつなぐ |
+| `GET /setting`・`GET` / `POST /setting/values` | このエンジンの設定画面と、その値（上記。VOICEVOX ENGINE の `/setting` とは中身が違います） |
 | `GET /singers`・`/presets`・`/user_dict`、`POST /import_user_dict`・`/morphable_targets`・`/validate_kana` | 対応していない機能。空の答えを返します |
 
 - **文の受け渡し**: Irodori-TTS は漢字かな交じりの文から直接音声を作り、アクセントやモーラを持ちません。そこで `audio_query` の

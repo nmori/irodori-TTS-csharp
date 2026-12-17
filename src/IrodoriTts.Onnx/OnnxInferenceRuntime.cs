@@ -459,7 +459,7 @@ public sealed class OnnxInferenceRuntime : IDisposable
         }
 
         bool isMeanFlow = cfg.IsMeanFlow;
-        int numSteps = req.NumSteps ?? (isMeanFlow ? 4 : 40);
+        int numSteps = (isMeanFlow ? req.MeanFlowNumSteps : null) ?? req.NumSteps ?? (isMeanFlow ? 4 : 40);
         int batch = req.NumCandidates;
         if (numSteps <= 0 || batch <= 0) throw new ArgumentException("num_steps and num_candidates must be > 0.");
         string text = TextNormalizer.Normalize(req.Text).Trim();

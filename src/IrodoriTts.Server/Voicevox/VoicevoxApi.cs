@@ -17,6 +17,18 @@ public sealed class VoicevoxOptions
 
     /// <summary>GET /supported_devices (<c>cpu</c>, <c>cuda</c>, <c>dml</c>).</summary>
     public Func<JsonObject> SupportedDevices { get; init; } = () => new JsonObject { ["cpu"] = true, ["cuda"] = false, ["dml"] = false };
+
+    /// <summary>The engine's settings (GET /setting; kept in memory only unless a file is given).</summary>
+    public VoicevoxSettingsStore Settings { get; init; } = new(null);
+
+    /// <summary>Started in VOICEVOX's GPU mode (--use_gpu).</summary>
+    public bool UseGpu { get; init; }
+
+    /// <summary>A discrete GPU that WebGPU can use is present (the settings page offers WebGPU then).</summary>
+    public Func<bool> HasDiscreteWebGpu { get; init; } = () => false;
+
+    /// <summary>Start-up settings that could not be followed (see <see cref="VoicevoxStartup.Apply"/>).</summary>
+    public IReadOnlyList<string> StartupNotes { get; init; } = [];
 }
 
 /// <summary>
@@ -93,7 +105,12 @@ internal static class VoicevoxApi
             int.TryParse(r.Query["speaker"].ToString() is { Length: > 0 } s ? s : r.Query["style_id"].ToString(),
                 NumberStyles.Integer, CultureInfo.InvariantCulture, out int id) ? id : null;
 
-        var manifest = new Lazy<JsonObject>(() => VoicevoxManifest.Build(vv.LicenseDir));
+        // The editor links to the engine's URL (multi-engine dialog) and shows the terms (help menu), and opens their
+        // links in the browser: both lead to the settings page, at the port VOICEVOX started the engine on.
+        string settingsUrl = SettingsUrl(o.Host, o.Port);
+        var manifest = new Lazy<JsonObject>(() => VoicevoxManifest.Build(vv.LicenseDir, settingsUrl));
+
+        MapSettings(app, o, vv, models);
 
         app.MapGet("/version", () => Results.Json(vv.EngineVersion));
         app.MapGet("/core_versions", () => Results.Json(new JsonArray(vv.EngineVersion)));
@@ -313,6 +330,7 @@ internal static class VoicevoxApi
 
             var audio = new List<float>();
             int rate = SampleRate;
+            string steps = "default";
             var sw = System.Diagnostics.Stopwatch.StartNew();
             if (text.Length > 0)
             {
@@ -326,6 +344,13 @@ internal static class VoicevoxApi
                 try
                 {
                     new SpeechOptions(new JsonObject(), new JsonObject(), o.Defaults).ApplySampling(req, speed);
+                    // The quality of the settings page: steps for either kind of checkpoint, since a model loaded on
+                    // its first request cannot tell yet which it is.
+                    var (rfSteps, meanFlowSteps) = vv.Settings.Current.Steps();
+                    if (rfSteps is not null) req.NumSteps = rfSteps;
+                    if (meanFlowSteps is not null) req.MeanFlowNumSteps = meanFlowSteps;
+                    if (req.NumSteps is not null || req.MeanFlowNumSteps is not null)
+                        steps = $"{req.NumSteps?.ToString(CultureInfo.InvariantCulture) ?? "default"}/{req.MeanFlowNumSteps?.ToString(CultureInfo.InvariantCulture) ?? "default"} (RF/MeanFlow)";
                 }
                 catch (Exception ex) when (ex is SpeechOptionException or FormatException or InvalidOperationException)
                 {
@@ -377,9 +402,97 @@ internal static class VoicevoxApi
                 }
             }
             o.Log($"[voicevox] style={style.Id} ({style.Voice.Id} / {style.ModelId}) chars={text.Length} " +
-                  $"audio={audio.Count / (double)rate:F2}s took={sw.Elapsed.TotalSeconds:F2}s");
+                  $"steps={steps} audio={audio.Count / (double)rate:F2}s took={sw.Elapsed.TotalSeconds:F2}s");
             return (Wav(stereo ? [mono, mono] : [mono], outputRate), null);
         }
+    }
+
+    /// <summary>The settings page's address as the editor's browser reaches it (a wildcard host is this PC).</summary>
+    internal static string SettingsUrl(string host, int port)
+    {
+        string h = host is "0.0.0.0" or "::" or "*" or "+" or "" ? "127.0.0.1" : host.Contains(':') ? $"[{host}]" : host;
+        return $"http://{h}:{port.ToString(CultureInfo.InvariantCulture)}/setting";
+    }
+
+    private static readonly Lazy<string> SettingsHtml = new(() =>
+    {
+        using var stream = typeof(VoicevoxApi).Assembly.GetManifestResourceStream("voicevox/setting.html")
+            ?? throw new InvalidOperationException("voicevox/setting.html is not embedded.");
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    });
+
+    /// <summary>
+    /// GET /setting: the settings page. GET /setting/values: the settings and the engine's state. POST
+    /// /setting/values (JSON only, so a page of another site cannot send it as a form): change and save them.
+    /// </summary>
+    private static void MapSettings(WebApplication app, ServerOptions o, VoicevoxOptions vv,
+        Func<IReadOnlyList<(string Id, ISpeechEngine Engine)>> models)
+    {
+        JsonObject State()
+        {
+            var store = vv.Settings;
+            var current = store.Current;
+            var main = models().FirstOrDefault();
+            var notes = new JsonArray();
+            foreach (var note in vv.StartupNotes) notes.Add(note);
+            return new JsonObject
+            {
+                ["settings"] = current.ToJson(),
+                ["running"] = store.Running.ToJson(),
+                ["needs_restart"] = current.NeedsRestartFrom(store.Running),
+                ["use_gpu"] = vv.UseGpu,
+                ["devices"] = vv.SupportedDevices(),
+                ["webgpu"] = vv.HasDiscreteWebGpu(),
+                ["backend"] = main.Engine switch
+                {
+                    null => null,
+                    PendingEngine { IsReady: false } pending => pending.Error is string error ? $"読み込みに失敗しました: {error}" : "読み込み中",
+                    var e => e.Description,
+                },
+                ["settings_file"] = store.FilePath,
+                ["load_error"] = store.LoadError,
+                ["notes"] = notes,
+                ["version"] = vv.EngineVersion,
+            };
+        }
+
+        app.MapGet("/setting", () => Results.Content(SettingsHtml.Value, "text/html; charset=utf-8"));
+        app.MapGet("/setting/values", () => Results.Json(State()));
+        app.MapPost("/setting/values", async (HttpRequest r) =>
+        {
+            static IResult Fail(int status, string message) => Results.Json(new JsonObject { ["detail"] = message }, statusCode: status);
+            if (!r.HasJsonContentType()) return Fail(415, "設定は JSON（Content-Type: application/json）で送ってください。");
+            JsonObject? body;
+            try
+            {
+                body = await JsonNode.ParseAsync(r.Body) as JsonObject;
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                body = null;
+            }
+            if (body is null) return Fail(422, "設定を JSON のオブジェクトで送ってください。");
+            VoicevoxSettings next;
+            try
+            {
+                next = VoicevoxSettings.FromJson(body, vv.Settings.Current);
+            }
+            catch (ArgumentException ex)
+            {
+                return Fail(422, ex.Message);
+            }
+            try
+            {
+                vv.Settings.Save(next);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return Fail(500, $"設定を保存できませんでした: {ex.Message}");
+            }
+            o.Log($"[voicevox] settings saved: {next.ToJson().ToJsonString()}");
+            return Results.Json(State());
+        });
     }
 
     private static byte[] Wav(float[][] channels, int sampleRate)

@@ -508,7 +508,7 @@ public sealed class InferenceRuntime : IDisposable
         }
 
         bool isMeanFlow = cfg.IsMeanFlow;
-        int numSteps = req.NumSteps ?? (isMeanFlow ? 4 : 40);
+        int numSteps = (isMeanFlow ? req.MeanFlowNumSteps : null) ?? req.NumSteps ?? (isMeanFlow ? 4 : 40);
         if (numSteps <= 0) throw new ArgumentException($"num_steps must be > 0, got {numSteps}");
         if (req.Seconds is double s0 && s0 <= 0) throw new ArgumentException("seconds must be > 0 when provided.");
         if (req.DurationScale <= 0) throw new ArgumentException("duration_scale must be > 0.");

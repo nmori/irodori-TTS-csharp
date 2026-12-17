@@ -85,6 +85,11 @@ public sealed class SamplingRequest
     public int? MaxCaptionLen { get; set; }
     /// <summary>null = 40 for RF checkpoints, 4 for MeanFlow checkpoints.</summary>
     public int? NumSteps { get; set; }
+    /// <summary>
+    /// Steps for a MeanFlow checkpoint, used there instead of <see cref="NumSteps"/> when set: a caller that does not
+    /// know which kind of checkpoint will serve the request can give both (null = <see cref="NumSteps"/>).
+    /// </summary>
+    public int? MeanFlowNumSteps { get; set; }
     public double CfgScaleText { get; set; } = 3.0;
     public double CfgScaleCaption { get; set; } = 3.0;
     public double CfgScaleSpeaker { get; set; } = 5.0;

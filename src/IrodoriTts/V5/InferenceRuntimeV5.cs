@@ -400,7 +400,7 @@ public sealed class InferenceRuntimeV5 : IDisposable
         {
             throw new ArgumentException("This MeanFlow model was distilled without voice captions; use a speaker reference or no speaker condition");
         }
-        int numSteps = req.NumSteps ?? (meanFlow ? DefaultMeanFlowSteps : DefaultRfSteps);
+        int numSteps = (meanFlow ? req.MeanFlowNumSteps : null) ?? req.NumSteps ?? (meanFlow ? DefaultMeanFlowSteps : DefaultRfSteps);
         if (numSteps <= 0) throw new ArgumentException($"num_steps must be > 0, got {numSteps}");
         if (req.Seconds is double s0 && (!double.IsFinite(s0) || s0 <= 0)) throw new ArgumentException($"seconds must be > 0 when provided, got {s0}");
         if (!double.IsFinite(req.DurationScale) || req.DurationScale <= 0) throw new ArgumentException($"duration_scale must be > 0, got {req.DurationScale}");

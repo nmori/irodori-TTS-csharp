@@ -32,8 +32,12 @@ internal static class VoicevoxManifest
     /// <summary>The engine's icon (PNG).</summary>
     public static byte[] Icon() => ResourceBytes("icon.png");
 
-    /// <summary>GET /engine_manifest: the packaged manifest with its files read in and the features as booleans.</summary>
-    public static JsonObject Build(string licenseDir)
+    /// <summary>
+    /// GET /engine_manifest: the packaged manifest with its files read in and the features as booleans. With
+    /// <paramref name="settingsUrl"/>, the engine's URL is the settings page, and the terms start with a link to it
+    /// (the editor has no menu item for an engine's settings; it opens both links in the browser).
+    /// </summary>
+    public static JsonObject Build(string licenseDir, string? settingsUrl = null)
     {
         var m = Packaged();
         var features = new JsonObject();
@@ -47,17 +51,23 @@ internal static class VoicevoxManifest
             ["name"] = m["name"]!.DeepClone(),
             ["brand_name"] = m["brand_name"]!.DeepClone(),
             ["uuid"] = m["uuid"]!.DeepClone(),
-            ["url"] = m["url"]!.DeepClone(),
+            ["url"] = settingsUrl ?? m["url"]!.GetValue<string>(),
             ["icon"] = Convert.ToBase64String(Icon()),
             ["default_sampling_rate"] = m["default_sampling_rate"]!.DeepClone(),
             ["frame_rate"] = m["frame_rate"]!.DeepClone(),
-            ["terms_of_service"] = ResourceText("terms_of_service.md"),
+            ["terms_of_service"] = settingsUrl is null ? ResourceText("terms_of_service.md") : SettingsLink(settingsUrl) + ResourceText("terms_of_service.md"),
             ["update_infos"] = JsonNode.Parse(ResourceText("update_infos.json")),
             ["dependency_licenses"] = DependencyLicenses(licenseDir),
             ["supported_vvlib_manifest_version"] = null,
             ["supported_features"] = features,
         };
     }
+
+    private static string SettingsLink(string settingsUrl) => $"""
+        > **[エンジンの設定を開く]({settingsUrl})**（ブラウザーで開きます）
+        > 音の品質、GPU の種類、計算の精度、CPU モードで使うモデルを変えられます。
+
+        """;
 
     /// <summary>
     /// The licenses shipped in the package's license folder (the same texts as the server's distribution): the
