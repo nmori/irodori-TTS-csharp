@@ -21,15 +21,17 @@ internal sealed record VoicevoxProsodySettings
 }
 
 /// <summary>
-/// VOICEVOX's pitch, intonation, question rise and pause settings on speech Irodori-TTS has already made (the model
-/// has no control over any of them). VOICEVOX applies them to each mora's log F0 and length before it synthesizes;
-/// here the same formulas run on the speech's F0 contour (resynthesized by PSOLA, timing kept) and on the silences
-/// the model left at the punctuation:
+/// VOICEVOX's pitch, intonation, question rise, pause and speed settings on speech Irodori-TTS has already made at
+/// its own pace (the model has no control over the first four, and garbles the speech when asked for another pace).
+/// VOICEVOX applies them to each mora's log F0 and length before it synthesizes; here the same formulas run on the
+/// speech's F0 contour (resynthesized by PSOLA, timing kept), on the silences the model left at the punctuation,
+/// and on the whole (time-stretched by WSOLA, pitch kept):
 /// <list type="bullet">
 /// <item>question rise: the end of a phrase ending in "？" rises to log F0 + 0.3 (at most 6.5);</item>
 /// <item>pitch: log F0 × 2^pitchScale;</item>
 /// <item>intonation: log F0 − mean, × intonationScale, + mean (mean of the voiced frames);</item>
-/// <item>pauses: (pauseLength ÷ speedScale, or the length the model gave) × pauseLengthScale.</item>
+/// <item>pauses: (pauseLength, or the length the model gave) × pauseLengthScale;</item>
+/// <item>speed: every length ÷ speedScale (the pauses and the question rise included, as in VOICEVOX).</item>
 /// </list>
 /// Settings left at their defaults leave the audio untouched.
 /// </summary>
@@ -86,7 +88,7 @@ internal static class VoicevoxProsody
 
     /// <summary>Whether <paramref name="s"/> changes anything (<see cref="Apply"/> returns the audio as it is otherwise).</summary>
     public static bool Changes(VoicevoxProsodySettings s, IReadOnlyList<VoicevoxPhrase> phrases) =>
-        ChangesPitch(s, phrases) || ChangesPauses(s);
+        ChangesPitch(s, phrases) || ChangesPauses(s) || s.SpeedScale != 1;
 
     private static bool ChangesPitch(VoicevoxProsodySettings s, IReadOnlyList<VoicevoxPhrase> phrases) =>
         s.PitchScale != 0 || s.IntonationScale != 1 || (s.InterrogativeUpspeak && phrases.Any(p => p.IsInterrogative));
@@ -97,21 +99,33 @@ internal static class VoicevoxProsody
     /// <paramref name="audio"/> with the settings applied. <paramref name="joins"/> are the samples where separately
     /// synthesized pieces of the text were joined (each at punctuation): pauses even when no silence is heard there.
     /// </summary>
-    /// <exception cref="ArgumentException">The pauses would make the audio longer than <see cref="MaxOutputSeconds"/>.</exception>
+    /// <exception cref="ArgumentException">The pauses and the speed would make the audio longer than <see cref="MaxOutputSeconds"/>.</exception>
     public static float[] Apply(float[] audio, int rate, IReadOnlyList<VoicevoxPhrase> phrases, IReadOnlyList<int> joins, VoicevoxProsodySettings s)
     {
         bool pitch = ChangesPitch(s, phrases), pauses = ChangesPauses(s);
-        if (!pitch && !pauses || audio.Length == 0) return audio;
+        if (!pitch && !pauses && s.SpeedScale == 1 || audio.Length == 0) return audio;
 
-        var span = Prosody.SpeechSpan(audio, rate);
-        if (span.End <= span.Start) return audio;
-        var gaps = Candidates(audio, rate, joins, span);
-        var matched = MatchPauses(phrases, gaps, span, rate);
-
-        if (pitch) audio = ApplyPitch(audio, rate, phrases, matched, span, s);
-        if (pauses) audio = ApplyPauses(audio, rate, matched, s);
+        if (pitch || pauses)
+        {
+            var span = Prosody.SpeechSpan(audio, rate);
+            if (span.End > span.Start)
+            {
+                var gaps = Candidates(audio, rate, joins, span);
+                var matched = MatchPauses(phrases, gaps, span, rate);
+                if (pitch) audio = ApplyPitch(audio, rate, phrases, matched, span, s);
+                if (pauses) audio = ApplyPauses(audio, rate, matched, s);
+            }
+        }
+        if (s.SpeedScale != 1)
+        {
+            if (audio.Length / s.SpeedScale > MaxOutputSeconds * rate) throw TooLong();
+            audio = TimeStretch.Apply(audio, rate, s.SpeedScale);
+        }
         return audio;
     }
+
+    private static ArgumentException TooLong() =>
+        new($"音声が {MaxOutputSeconds} 秒を超えます。pauseLength・pauseLengthScale を小さくするか、speedScale を大きくしてください。");
 
     /// <summary>The silences between phrases, and each join that is not inside one (as an empty gap).</summary>
     internal static List<(int Start, int End)> Candidates(float[] audio, int rate, IReadOnlyList<int> joins, (int Start, int End) span)
@@ -212,7 +226,8 @@ internal static class VoicevoxProsody
                 int earliest = Math.Max(0, lastFrame - (int)(0.1 * rate / f0.Hop));
                 while (lastFrame > earliest && log[lastFrame] == 0) lastFrame--;
                 if (log[lastFrame] == 0) continue;
-                int frames = Math.Max(1, (int)Math.Round(UpspeakSeconds / Math.Max(0.25, s.SpeedScale) * rate / f0.Hop));
+                // 0.15 s of the speech as it will be heard: at the model's pace, 0.15 × speedScale (then ÷ speedScale).
+                int frames = Math.Max(1, (int)Math.Round(UpspeakSeconds * s.SpeedScale * rate / f0.Hop));
                 for (int k = 0; k < frames && lastFrame - k >= 0; k++)
                 {
                     int f = lastFrame - k;
@@ -240,11 +255,13 @@ internal static class VoicevoxProsody
         if (edits.Count == 0) return audio;
         var targets = edits.Select(g =>
         {
-            double seconds = s.PauseLength is double fixedLength ? fixedLength / Math.Max(0.25, s.SpeedScale) : (g.End - g.Start) / (double)rate;
-            return (int)Math.Round(Math.Min(seconds * s.PauseLengthScale, VoicevoxApi.MaxSilenceSeconds) * rate);
+            // ÷ speedScale comes with the speed (Apply); a pause is kept to the silence cap as heard.
+            double seconds = s.PauseLength ?? (g.End - g.Start) / (double)rate;
+            double cap = VoicevoxApi.MaxSilenceSeconds * s.SpeedScale;
+            return (int)Math.Round(Math.Min(seconds * s.PauseLengthScale, cap) * rate);
         }).ToList();
         long length = audio.Length + targets.Sum(t => (long)t) - edits.Sum(g => (long)(g.End - g.Start));
-        if (length > MaxOutputSeconds * rate) throw new ArgumentException($"無音を伸ばすと音声が {MaxOutputSeconds} 秒を超えます。pauseLength か pauseLengthScale を小さくしてください。");
+        if (length / s.SpeedScale > MaxOutputSeconds * rate) throw TooLong();
 
         var output = new float[length];
         int read = 0, written = 0;

@@ -69,8 +69,8 @@ internal sealed record RenderJob
 /// <item>each voice of the voices folder is a speaker, and each served model one of its styles;</item>
 /// <item>/audio_query carries the sentence in its accent phrases (see <see cref="VoicevoxText"/>), with the user
 ///   dictionary's readings put in;</item>
-/// <item>/synthesis reads it back, synthesizes it and applies speedScale, pitchScale, intonationScale, the question
-///   rise, the pauses (see <see cref="VoicevoxProsody"/>), volumeScale, the leading and trailing silence,
+/// <item>/synthesis reads it back, synthesizes it and applies pitchScale, intonationScale, the question rise, the
+///   pauses and speedScale (see <see cref="VoicevoxProsody"/>), volumeScale, the leading and trailing silence,
 ///   outputSamplingRate and outputStereo. Per-mora pitch and lengths are not supported (the model has no morae), and
 ///   the manifest says so, so the editor greys them out.</item>
 /// </list>
@@ -536,8 +536,9 @@ internal static class VoicevoxApi
                 Style = style,
                 Text = text,
                 Volume = volume,
-                Pre = pre,
-                Post = post,
+                // VOICEVOX divides the leading and trailing silence by the speed too.
+                Pre = pre / speed,
+                Post = post / speed,
                 OutputRate = (int)rateValue,
                 Stereo = stereo,
                 Prosody = prosody,
@@ -555,7 +556,10 @@ internal static class VoicevoxApi
             string steps = "default";
             try
             {
-                new SpeechOptions(new JsonObject(), new JsonObject(), o.Defaults).ApplySampling(req, speed);
+                // The model speaks at its own pace: asked for a shorter or longer duration it garbles the speech
+                // (ASR errors at speed 0.5 / 2: 0.92 / 0.80 on v4, 0.61 / 0.56 on v5-MF, against 0.13 / 0.15 at 1), so
+                // the speed is applied to the finished speech (0.24 / 0.15 and 0.24 / 0.14 so).
+                new SpeechOptions(new JsonObject(), new JsonObject(), o.Defaults).ApplySampling(req, 1.0);
                 // The quality of the settings page: steps for either kind of checkpoint, since a model loaded on
                 // its first request cannot tell yet which it is.
                 var (rfSteps, meanFlowSteps) = vv.Settings.Current.Steps();

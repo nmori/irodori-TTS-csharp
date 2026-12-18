@@ -529,10 +529,34 @@ public class VoicevoxApiTests
         query["pauseLengthScale"] = 2.0;    // after pauseLength, and both before speedScale (VOICEVOX's order)
         query["speedScale"] = 2.0;
         wav = await SynthesisWav(s, query, style);
-        Assert.InRange(wav.Length, 48000 * 1.3 - 2, 48000 * 1.3 + 2);
+        Assert.InRange(wav.Length, 48000 * 0.8 - 2, 48000 * 0.8 + 2);     // (1 s + 0.3 s × 2) ÷ 2
 
         query["pauseLength"] = null;   // the model's own pause (none here) × 2 is still none
-        Assert.Equal(48000, (await SynthesisWav(s, query, style)).Length);
+        Assert.InRange((await SynthesisWav(s, query, style)).Length, 24000 - 2, 24000 + 2);
+    }
+
+    [Theory]
+    [InlineData(0.5)]
+    [InlineData(1.5)]
+    [InlineData(2.0)]
+    public async Task SpeedScale_StretchesTheSpeech_NotTheModel(double speed)
+    {
+        await using var s = await Start();
+        int style = await StyleId(s, "alice", "v4");
+        var query = await AudioQuery(s, "こんにちは。", style);
+        query["prePhonemeLength"] = 0.2;
+        query["postPhonemeLength"] = 0.1;
+        query["speedScale"] = speed;
+        var wav = await SynthesisWav(s, query, style);
+        // The model speaks at its own pace (asked for another, it garbles the speech).
+        var req = Assert.Single(s.Engine.Requests);
+        Assert.Equal(1.0, req.DurationScale);
+        // Everything, the silence around the speech too, ÷ speed (VOICEVOX); the pitch stays.
+        double expected = (0.2 + 0.5 + 0.1) / speed * 48000;
+        Assert.InRange(wav.Length, expected - 3, expected + 3);
+        double start = 0.2 / speed, length = 0.5 / speed;
+        Assert.InRange(MedianF0(wav, start + length * 0.2, start + length * 0.8), 435, 445);
+        Assert.True(wav.Samples[0].Take((int)(start * 48000) - 2).All(x => x == 0));
     }
 
     [Theory]
