@@ -81,7 +81,7 @@
         },
         "streaming_synthesis": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "ストリーミング音声合成"
         }
     }

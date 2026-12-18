@@ -64,7 +64,7 @@ public class VoicevoxApiTests
         Assert.Equal(new[] { "alice", "bob" }, speakers.Select(x => (string)x!["name"]!));  // "none" is left out
         var styles = speakers[0]!["styles"]!.AsArray();
         Assert.Equal(new[] { "v4", "v5", "v5 高速" }, styles.Select(x => (string)x!["name"]!));
-        Assert.All(styles, x => Assert.Equal("talk", (string?)x!["type"]));
+        Assert.All(styles, x => Assert.Equal("streaming_talk", (string?)x!["type"]));   // the editor plays them by streaming
         var ids = speakers.SelectMany(x => x!["styles"]!.AsArray()).Select(x => (int)x!["id"]!).ToList();
         Assert.Equal(ids.Count, ids.Distinct().Count());
 
@@ -547,6 +547,78 @@ public class VoicevoxApiTests
         var query = await AudioQuery(s, "テスト。", style);
         query[key] = value;
         Assert.Equal((HttpStatusCode)422, (await Synthesis(s, query, style)).StatusCode);
+    }
+
+    [Theory]
+    [InlineData(4, "{}", 0.0)]                                    // streamed while decoding
+    [InlineData(4, "{}", 0.33)]                                   // from the middle (the editor's play position)
+    [InlineData(4, """{"outputStereo":true}""", 0.05)]
+    [InlineData(0, "{}", 0.2)]                                    // a runtime that does not stream
+    [InlineData(4, """{"pitchScale":0.05}""", 0.0)]               // applied to the whole speech: made whole first
+    [InlineData(4, """{"outputSamplingRate":24000}""", 0.1)]      // resampled: made whole first
+    public async Task StreamingSynthesis_IsTheSynthesisFromTheOffset(int pieces, string settings, double offset)
+    {
+        await using var s = await Start();
+        s.Engine.StreamPieces = pieces;
+        int style = await StyleId(s, "alice", "v4");
+        var query = await AudioQuery(s, "ストリーミング。", style);
+        foreach (var (key, value) in JsonNode.Parse(settings)!.AsObject()) query[key] = value!.DeepClone();
+        var whole = await (await Synthesis(s, query, style)).Content.ReadAsByteArrayAsync();
+
+        var r = await s.PostJsonAsync($"/streaming_synthesis?speaker={style}&start_offset={offset.ToString(System.Globalization.CultureInfo.InvariantCulture)}&segment_length=0.3", query.ToJsonString());
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        Assert.Equal("audio/wav", r.Content.Headers.ContentType?.MediaType);
+        var streamed = await r.Content.ReadAsByteArrayAsync();
+        Assert.Equal(streamed.Length, r.Content.Headers.ContentLength);
+
+        var a = WavFile.Read(new MemoryStream(whole));
+        var b = WavFile.Read(new MemoryStream(streamed));
+        Assert.Equal(a.SampleRate, b.SampleRate);
+        Assert.Equal(a.Channels, b.Channels);
+        int skip = (int)Math.Round(offset * a.SampleRate);
+        Assert.Equal(a.Length - skip, b.Length);
+        Assert.Equal(whole.AsSpan(44 + skip * 2 * a.Channels).ToArray(), streamed.AsSpan(44).ToArray());
+    }
+
+    [Fact]
+    public async Task StreamingSynthesis_SendsTheStartBeforeTheEndIsMade()
+    {
+        await using var s = await Start();
+        s.Engine.StreamPieces = 4;
+        using var hold = new SemaphoreSlim(0);
+        s.Engine.HoldAfterFirstPiece = hold;
+        int style = await StyleId(s, "alice", "v4");
+        var query = await AudioQuery(s, "ストリーミング。", style);
+        var request = new HttpRequestMessage(HttpMethod.Post, $"/streaming_synthesis?speaker={style}")
+        {
+            Content = new StringContent(query.ToJsonString(), Encoding.UTF8, "application/json"),
+        };
+        using var r = await s.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+        Assert.Equal(44 + (4800 + 24000 + 4800) * 2, r.Content.Headers.ContentLength);
+        await using var body = await r.Content.ReadAsStreamAsync();
+        var start = new byte[44 + 4800 * 2 + 100];
+        await body.ReadExactlyAsync(start);   // the header, the leading silence and the first piece, while the model waits
+        Assert.Equal("RIFF", Encoding.ASCII.GetString(start, 0, 4));
+        hold.Release();
+        var rest = new MemoryStream();
+        await body.CopyToAsync(rest);
+        Assert.Equal(r.Content.Headers.ContentLength, start.Length + rest.Length);
+    }
+
+    [Fact]
+    public async Task StreamingSynthesis_PastTheEnd_Is400()
+    {
+        await using var s = await Start();
+        s.Engine.StreamPieces = 4;
+        int style = await StyleId(s, "alice", "v4");
+        var query = await AudioQuery(s, "短い。", style);
+        // 0.1 s + 0.5 s + 0.1 s
+        var r = await s.PostJsonAsync($"/streaming_synthesis?speaker={style}&start_offset=0.7", query.ToJsonString());
+        Assert.Equal(HttpStatusCode.BadRequest, r.StatusCode);
+        r = await s.PostJsonAsync($"/streaming_synthesis?speaker={style}&start_offset=-1", query.ToJsonString());
+        Assert.Equal((HttpStatusCode)422, r.StatusCode);
+        var manifest = JsonNode.Parse(await s.Client.GetStringAsync("/engine_manifest"))!;
+        Assert.True((bool)manifest["supported_features"]!["streaming_synthesis"]!);
     }
 
     [Fact]

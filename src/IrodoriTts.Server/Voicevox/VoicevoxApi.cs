@@ -34,6 +34,28 @@ public sealed class VoicevoxOptions
     public IReadOnlyList<string> StartupNotes { get; init; } = [];
 }
 
+/// <summary>A synthesis of the VOICEVOX API: an AudioQuery's settings checked, and the model's request.</summary>
+internal sealed record RenderJob
+{
+    public required VoicevoxStyle Style { get; init; }
+    public required string Text { get; init; }
+    public double Volume { get; init; } = 1;
+    public double Pre { get; init; }
+    public double Post { get; init; }
+    public int OutputRate { get; init; } = VoicevoxApi.SampleRate;
+    public bool Stereo { get; init; }
+    public required VoicevoxProsodySettings Prosody { get; init; }
+    public required List<VoicevoxPhrase> Phrases { get; init; }
+
+    /// <summary>The model; null when there is no text (the answer is the silence alone).</summary>
+    public ISpeechEngine? Engine { get; init; }
+    public SamplingRequest? Request { get; init; }
+    /// <summary>The text cut into the pieces synthesized one by one (long text).</summary>
+    public IReadOnlyList<string> Pieces { get; init; } = [];
+    public string Steps { get; init; } = "default";
+    public System.Diagnostics.Stopwatch Clock { get; } = System.Diagnostics.Stopwatch.StartNew();
+}
+
 /// <summary>
 /// The part of the VOICEVOX ENGINE HTTP API that the VOICEVOX editor uses for talk (no singing), on top of the same
 /// engines and voices folder as /v1/audio/speech:
@@ -130,7 +152,8 @@ internal static class VoicevoxApi
             {
                 ["name"] = st.Name,
                 ["id"] = st.Id,
-                ["type"] = "talk",
+                // streaming_talk: the editor plays (and exports) through /streaming_synthesis; otherwise a talk style.
+                ["type"] = "streaming_talk",
             }).ToArray()),
             ["version"] = vv.EngineVersion,
             ["supported_features"] = new JsonObject { ["permitted_synthesis_morphing"] = "NOTHING" },
@@ -328,67 +351,98 @@ internal static class VoicevoxApi
         // Synthesize the sentence of an AudioQuery in a style and apply the query's output settings.
         async Task<(byte[] Wav, IResult? Error)> Render(HttpContext ctx, VoicevoxStyle style, JsonObject query)
         {
+            var (job, error) = Plan(ctx, style, query);
+            if (job is null) return ([], error);
+            var (speech, rate, failed) = await Speech(ctx, job);
+            if (failed is not null) return ([], failed);
+            var (mono, finishError) = Finish(job, speech, rate);
+            if (finishError is not null) return ([], finishError);
+            return (Wav(job.Stereo ? [mono, mono] : [mono], job.OutputRate), null);
+        }
+
+        // Check the query's settings and prepare the model's request (null when there is no text to say).
+        (RenderJob? Job, IResult? Error) Plan(HttpContext ctx, VoicevoxStyle style, JsonObject query)
+        {
             static double Num(JsonNode? node, double fallback) =>
                 node is JsonValue v && v.TryGetValue<double>(out var d) ? d : fallback;
 
             string text = VoicevoxText.FromAccentPhrases(query["accent_phrases"]);
-            if (text.Length > ServerApp.MaxInputChars) return ([], Detail(422, $"文章は {ServerApp.MaxInputChars} 文字までです（{text.Length} 文字）。"));
+            if (text.Length > ServerApp.MaxInputChars) return (null, Detail(422, $"文章は {ServerApp.MaxInputChars} 文字までです（{text.Length} 文字）。"));
             double speed = Num(query["speedScale"], 1.0);
             double volume = Num(query["volumeScale"], 1.0);
             double pre = Num(query["prePhonemeLength"], 0.1);
             double post = Num(query["postPhonemeLength"], 0.1);
             double rateValue = Num(query["outputSamplingRate"], SampleRate);
-            if (!double.IsFinite(speed) || !double.IsFinite(volume) || volume < 0) return ([], Detail(422, "speedScale と volumeScale には 0 以上の数を指定してください。"));
+            if (!double.IsFinite(speed) || !double.IsFinite(volume) || volume < 0) return (null, Detail(422, "speedScale と volumeScale には 0 以上の数を指定してください。"));
             speed = Math.Clamp(speed, 0.25, 4.0);
             // Checked before anything is allocated: the silence is part of the answer, so an unbounded length would let
             // one request take all of the memory.
             if (!double.IsFinite(pre) || !double.IsFinite(post) || pre is < 0 or > MaxSilenceSeconds || post is < 0 or > MaxSilenceSeconds)
-                return ([], Detail(422, $"prePhonemeLength と postPhonemeLength は 0〜{MaxSilenceSeconds} 秒で指定してください。"));
+                return (null, Detail(422, $"prePhonemeLength と postPhonemeLength は 0〜{MaxSilenceSeconds} 秒で指定してください。"));
             if (!double.IsFinite(rateValue) || rateValue != Math.Floor(rateValue) || !OutputSampleRates.Contains((int)Math.Clamp(rateValue, 0, int.MaxValue)))
-                return ([], Detail(422, $"outputSamplingRate {rateValue.ToString(CultureInfo.InvariantCulture)} には対応していません（{string.Join(" / ", OutputSampleRates)} Hz）。"));
-            int outputRate = (int)rateValue;
+                return (null, Detail(422, $"outputSamplingRate {rateValue.ToString(CultureInfo.InvariantCulture)} には対応していません（{string.Join(" / ", OutputSampleRates)} Hz）。"));
             bool stereo = query["outputStereo"] is JsonValue sv && sv.TryGetValue<bool>(out var b) && b;
             if (Prosody(ctx.Request, query, speed) is not { } prosody)
-                return ([], Detail(422, $"pitchScale は -1〜1、intonationScale と pauseLengthScale は 0〜{MaxScale}、pauseLength は null か 0〜{MaxSilenceSeconds} 秒で指定してください。"));
-            var phrases = VoicevoxProsody.Phrases(query["accent_phrases"]);
+                return (null, Detail(422, $"pitchScale は -1〜1、intonationScale と pauseLengthScale は 0〜{MaxScale}、pauseLength は null か 0〜{MaxSilenceSeconds} 秒で指定してください。"));
+            var job = new RenderJob
+            {
+                Style = style,
+                Text = text,
+                Volume = volume,
+                Pre = pre,
+                Post = post,
+                OutputRate = (int)rateValue,
+                Stereo = stereo,
+                Prosody = prosody,
+                Phrases = VoicevoxProsody.Phrases(query["accent_phrases"]),
+            };
+            if (text.Length == 0) return (job, null);
 
+            var engine = EngineOf(style);
+            if (engine is null) return (null, Detail(404, $"モデル '{style.ModelId}' がありません。"));
+            var req = new SamplingRequest { Text = text };
+            var voice = style.Voice;
+            if (voice.RefEmbed is not null) req.RefEmbed = voice.RefEmbed;
+            else if (voice.RefLatents.Count > 0) req.RefLatents = voice.RefLatents.ToList();
+            else req.RefWavs = voice.RefWavs.ToList();
+            string steps = "default";
+            try
+            {
+                new SpeechOptions(new JsonObject(), new JsonObject(), o.Defaults).ApplySampling(req, speed);
+                // The quality of the settings page: steps for either kind of checkpoint, since a model loaded on
+                // its first request cannot tell yet which it is.
+                var (rfSteps, meanFlowSteps) = vv.Settings.Current.Steps();
+                if (rfSteps is not null) req.NumSteps = rfSteps;
+                if (meanFlowSteps is not null) req.MeanFlowNumSteps = meanFlowSteps;
+                if (req.NumSteps is not null || req.MeanFlowNumSteps is not null)
+                    steps = $"{req.NumSteps?.ToString(CultureInfo.InvariantCulture) ?? "default"}/{req.MeanFlowNumSteps?.ToString(CultureInfo.InvariantCulture) ?? "default"} (RF/MeanFlow)";
+            }
+            catch (Exception ex) when (ex is SpeechOptionException or FormatException or InvalidOperationException)
+            {
+                return (null, Detail(500, $"サーバーの既定値が正しくありません: {ex.Message}"));
+            }
+            req.Seed = VoicevoxCatalog.StableSeed(text, style.Id);
+            req.CancellationToken = ctx.RequestAborted;
+            return (job with
+            {
+                Engine = engine,
+                Request = req,
+                Steps = steps,
+                Pieces = o.ChunkingEnabled && text.Length > o.ChunkMinChars ? SpeechChunker.Split(text, o.ChunkMinChars, o.FirstSentenceChunkMinChars) : [text],
+            }, null);
+        }
+
+        // The speech at the model's rate: each piece synthesized, joined, and the prosody settings applied.
+        async Task<(float[] Speech, int Rate, IResult? Error)> Speech(HttpContext ctx, RenderJob job)
+        {
             var audio = new List<float>();
             var joins = new List<int>();
             int rate = SampleRate;
-            string steps = "default";
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            if (text.Length > 0)
+            if (job.Engine is { } engine && job.Request is { } req)
             {
-                var engine = EngineOf(style);
-                if (engine is null) return ([], Detail(404, $"モデル '{style.ModelId}' がありません。"));
-                var req = new SamplingRequest { Text = text };
-                var voice = style.Voice;
-                if (voice.RefEmbed is not null) req.RefEmbed = voice.RefEmbed;
-                else if (voice.RefLatents.Count > 0) req.RefLatents = voice.RefLatents.ToList();
-                else req.RefWavs = voice.RefWavs.ToList();
                 try
                 {
-                    new SpeechOptions(new JsonObject(), new JsonObject(), o.Defaults).ApplySampling(req, speed);
-                    // The quality of the settings page: steps for either kind of checkpoint, since a model loaded on
-                    // its first request cannot tell yet which it is.
-                    var (rfSteps, meanFlowSteps) = vv.Settings.Current.Steps();
-                    if (rfSteps is not null) req.NumSteps = rfSteps;
-                    if (meanFlowSteps is not null) req.MeanFlowNumSteps = meanFlowSteps;
-                    if (req.NumSteps is not null || req.MeanFlowNumSteps is not null)
-                        steps = $"{req.NumSteps?.ToString(CultureInfo.InvariantCulture) ?? "default"}/{req.MeanFlowNumSteps?.ToString(CultureInfo.InvariantCulture) ?? "default"} (RF/MeanFlow)";
-                }
-                catch (Exception ex) when (ex is SpeechOptionException or FormatException or InvalidOperationException)
-                {
-                    return ([], Detail(500, $"サーバーの既定値が正しくありません: {ex.Message}"));
-                }
-                req.Seed = VoicevoxCatalog.StableSeed(text, style.Id);
-                req.CancellationToken = ctx.RequestAborted;
-                var pieces = o.ChunkingEnabled && text.Length > o.ChunkMinChars
-                    ? SpeechChunker.Split(text, o.ChunkMinChars, o.FirstSentenceChunkMinChars)
-                    : [text];
-                try
-                {
-                    foreach (var piece in pieces)
+                    foreach (var piece in job.Pieces)
                     {
                         var r = req.Clone();
                         r.Text = piece;
@@ -398,51 +452,184 @@ internal static class VoicevoxApi
                         rate = result.SampleRate;
                     }
                 }
-                catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+                catch (Exception ex)
                 {
-                    return ([], Results.Empty);
+                    return ([], rate, SynthesisError(ctx, ex));
                 }
-                catch (Exception ex) when (ex is ArgumentException or FileNotFoundException or InvalidDataException or NotSupportedException)
+            }
+            return await PostProcess(job, [.. audio], rate, joins);
+        }
+
+        async Task<(float[] Speech, int Rate, IResult? Error)> PostProcess(RenderJob job, float[] speech, int rate, List<int> joins)
+        {
+            if (!VoicevoxProsody.Changes(job.Prosody, job.Phrases)) return (speech, rate, null);
+            try
+            {
+                return (await Task.Run(() => VoicevoxProsody.Apply(speech, rate, job.Phrases, joins, job.Prosody)), rate, null);
+            }
+            catch (ArgumentException ex)
+            {
+                return ([], rate, Detail(422, ex.Message));
+            }
+        }
+
+        IResult SynthesisError(HttpContext ctx, Exception ex)
+        {
+            switch (ex)
+            {
+                case OperationCanceledException when ctx.RequestAborted.IsCancellationRequested:
+                    return Results.Empty;
+                case ArgumentException or FileNotFoundException or InvalidDataException or NotSupportedException:
+                    return Detail(422, ex.Message);
+                default:
+                    o.Log($"[voicevox] synthesis failed: {ex}");
+                    return Detail(500, ex.GetBaseException().Message);
+            }
+        }
+
+        // Leading and trailing silence, volume and output rate: the mono samples of the answer.
+        (float[] Mono, IResult? Error) Finish(RenderJob job, float[] speech, int rate)
+        {
+            var mono = new float[(int)Math.Round(job.Pre * rate) + speech.Length + (int)Math.Round(job.Post * rate)];
+            int at = (int)Math.Round(job.Pre * rate);
+            for (int i = 0; i < speech.Length; i++) mono[at + i] = (float)(speech[i] * job.Volume);
+            if (job.OutputRate != rate)
+            {
+                try
+                {
+                    mono = AudioDsp.Resample(mono, rate, job.OutputRate);
+                }
+                catch (ArgumentException ex)
                 {
                     return ([], Detail(422, ex.Message));
+                }
+            }
+            o.Log($"[voicevox] style={job.Style.Id} ({job.Style.Voice.Id} / {job.Style.ModelId}) chars={job.Text.Length} " +
+                  $"steps={job.Steps} audio={speech.Length / (double)rate:F2}s took={job.Clock.Elapsed.TotalSeconds:F2}s");
+            return (mono, null);
+        }
+
+        // POST /streaming_synthesis (manifest: streaming_synthesis; the styles are streaming_talk): the WAV of
+        // /synthesis from start_offset seconds on, its exact length in the header and Content-Length, sent while the
+        // model's decoder makes it. That needs the length before the first sample: it is known once the model has
+        // sampled (before decoding), when the text is one piece and nothing is applied to the whole speech afterwards
+        // (pitch, intonation, question rise, pauses) at the model's rate. Otherwise the speech is made whole first and
+        // then sent. segment_length (the editor's latency setting) is not needed: each decoded piece goes out at once.
+        app.MapPost("/streaming_synthesis", async (HttpContext ctx) =>
+        {
+            if (StyleIdOf(ctx.Request) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
+            JsonObject? query;
+            try
+            {
+                query = await JsonNode.ParseAsync(ctx.Request.Body) as JsonObject;
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                query = null;
+            }
+            if (query is null) return Detail(422, "AudioQuery を JSON で送ってください。");
+            double offset = 0;
+            if (ctx.Request.Query["start_offset"].ToString() is { Length: > 0 } so
+                && (!double.TryParse(so, NumberStyles.Float, CultureInfo.InvariantCulture, out offset) || !double.IsFinite(offset) || offset < 0))
+                return Detail(422, "start_offset には 0 以上の秒数を指定してください。");
+            var (job, error) = Plan(ctx, style, query);
+            if (job is null) return error!;
+            int channels = job.Stereo ? 2 : 1;
+
+            bool live = job.Engine is not null && job.Request is not null && job.Pieces.Count == 1 && job.OutputRate == SampleRate
+                && !VoicevoxProsody.Changes(job.Prosody, job.Phrases);
+            if (live)
+            {
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+                var chunks = System.Threading.Channels.Channel.CreateUnbounded<AudioChunk>(new() { SingleReader = true });
+                var req = job.Request!.Clone();
+                req.CancellationToken = stop.Token;
+                req.OnAudioChunk = c => chunks.Writer.TryWrite(c);
+                var work = Task.Run(() => job.Engine!.Synthesize(req));
+                _ = work.ContinueWith(t => { _ = t.Exception; chunks.Writer.TryComplete(); }, TaskScheduler.Default);
+                if (await chunks.Reader.WaitToReadAsync(CancellationToken.None)
+                    && chunks.Reader.TryPeek(out var head) && head.TotalSamples >= 0 && head.SampleRate == job.OutputRate)
+                {
+                    int rate = head.SampleRate;
+                    long pre = (long)Math.Round(job.Pre * rate), post = (long)Math.Round(job.Post * rate);
+                    long total = pre + head.TotalSamples + post;
+                    long skip = (long)Math.Round(offset * rate);
+                    if (skip >= total)
+                    {
+                        stop.Cancel();
+                        return Detail(400, $"start_offset が音声の長さ（{total / (double)rate:F2} 秒）を超えています。");
+                    }
+                    var response = ctx.Response;
+                    response.ContentType = "audio/wav";
+                    response.ContentLength = 44 + (total - skip) * 2 * channels;
+                    long position = 0;   // samples of the whole (silence included) passed so far
+                    async Task Send(float[] samples, double gain)
+                    {
+                        long from = Math.Max(0, skip - position);
+                        position += samples.Length;
+                        if (from >= samples.Length) return;
+                        var part = samples.AsSpan((int)from).ToArray();
+                        if (gain != 1) for (int i = 0; i < part.Length; i++) part[i] = (float)(part[i] * gain);
+                        await response.Body.WriteAsync(Pcm16(part, channels), ctx.RequestAborted);
+                        await response.Body.FlushAsync(ctx.RequestAborted);
+                    }
+                    try
+                    {
+                        await response.Body.WriteAsync(WavFile.Pcm16Header(total - skip, channels, rate), ctx.RequestAborted);
+                        await Send(new float[pre], 1);
+                        long speech = 0;
+                        await foreach (var chunk in chunks.Reader.ReadAllAsync(ctx.RequestAborted))
+                        {
+                            // Never more than promised, even if the runtime were to hand out more.
+                            int n = (int)Math.Min(chunk.Samples.Length, head.TotalSamples - speech);
+                            if (n <= 0) continue;
+                            await Send(n == chunk.Samples.Length ? chunk.Samples : chunk.Samples[..n], job.Volume);
+                            speech += n;
+                        }
+                        await work;
+                        if (speech < head.TotalSamples) await Send(new float[head.TotalSamples - speech], 1);
+                        await Send(new float[post], 1);
+                        o.Log($"[voicevox] style={style.Id} ({style.Voice.Id} / {style.ModelId}) chars={job.Text.Length} " +
+                              $"steps={job.Steps} audio={head.TotalSamples / (double)rate:F2}s took={job.Clock.Elapsed.TotalSeconds:F2}s (streamed from {offset:F2}s)");
+                    }
+                    catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+                    {
+                    }
+                    catch (Exception ex)
+                    {
+                        o.Log($"[voicevox] failed while streaming: {ex.Message}");
+                        ctx.Abort();
+                    }
+                    return Results.Empty;
+                }
+
+                // The runtime did not stream (or not at the output rate): its result is the speech.
+                SamplingResult whole;
+                try
+                {
+                    whole = await work;
                 }
                 catch (Exception ex)
                 {
-                    o.Log($"[voicevox] synthesis failed: {ex}");
-                    return ([], Detail(500, ex.GetBaseException().Message));
+                    return SynthesisError(ctx, ex);
                 }
+                var (finished, finishError) = Finish(job, whole.Audio, whole.SampleRate);
+                return finishError ?? Partial(finished);
             }
 
-            float[] speech = [.. audio];
-            if (VoicevoxProsody.Changes(prosody, phrases))
+            var (spoken, spokenRate, failed) = await Speech(ctx, job);
+            if (failed is not null) return failed;
+            var (mono, monoError) = Finish(job, spoken, spokenRate);
+            return monoError ?? Partial(mono);
+
+            IResult Partial(float[] mono)
             {
-                try
-                {
-                    speech = await Task.Run(() => VoicevoxProsody.Apply(speech, rate, phrases, joins, prosody));
-                }
-                catch (ArgumentException ex)
-                {
-                    return ([], Detail(422, ex.Message));
-                }
+                long skip = (long)Math.Round(offset * job.OutputRate);
+                if (skip >= mono.Length) return Detail(400, $"start_offset が音声の長さ（{mono.Length / (double)job.OutputRate:F2} 秒）を超えています。");
+                var rest = mono[(int)skip..];
+                return Results.File(Wav(job.Stereo ? [rest, rest] : [rest], job.OutputRate), "audio/wav");
             }
-            var mono = new float[(int)Math.Round(pre * rate) + speech.Length + (int)Math.Round(post * rate)];
-            int at = (int)Math.Round(pre * rate);
-            for (int i = 0; i < speech.Length; i++) mono[at + i] = (float)(speech[i] * volume);
-            if (outputRate != rate)
-            {
-                try
-                {
-                    mono = AudioDsp.Resample(mono, rate, outputRate);
-                }
-                catch (ArgumentException ex)
-                {
-                    return ([], Detail(422, ex.Message));
-                }
-            }
-            o.Log($"[voicevox] style={style.Id} ({style.Voice.Id} / {style.ModelId}) chars={text.Length} " +
-                  $"steps={steps} audio={speech.Length / (double)rate:F2}s took={sw.Elapsed.TotalSeconds:F2}s");
-            return (Wav(stereo ? [mono, mono] : [mono], outputRate), null);
-        }
+        });
     }
 
     /// <summary>Largest intonationScale / pauseLengthScale accepted (the editor's sliders end at 2).</summary>
@@ -639,6 +826,19 @@ internal static class VoicevoxApi
                 return Results.NoContent();
             });
         });
+    }
+
+    /// <summary>Mono samples as 16-bit PCM of <paramref name="channels"/> equal channels (no header).</summary>
+    private static byte[] Pcm16(float[] mono, int channels)
+    {
+        if (channels == 1) return WavFile.ToPcm16Bytes(mono);
+        var buf = new byte[mono.Length * 2 * channels];
+        for (int i = 0; i < mono.Length; i++)
+        {
+            short v = WavFile.ToPcm16(mono[i]);
+            for (int c = 0; c < channels; c++) System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan((i * channels + c) * 2), v);
+        }
+        return buf;
     }
 
     private static byte[] Wav(float[][] channels, int sampleRate)
