@@ -343,6 +343,120 @@ public class VoicevoxApiTests
     }
 
     [Fact]
+    public async Task SpeakerInfo_AsUrls_ServesTheFiles()
+    {
+        await using var s = await Start();
+        var uuid = (string)(await Speakers(s))[0]!["speaker_uuid"]!;
+        var info = JsonNode.Parse(await s.Client.GetStringAsync($"/speaker_info?speaker_uuid={uuid}&resource_format=url"))!;
+        string portrait = (string)info["portrait"]!;
+        Assert.StartsWith(s.Client.BaseAddress!.GetLeftPart(UriPartial.Authority) + "/_resources/", portrait);
+        var png = await s.Client.GetAsync(portrait);
+        Assert.Equal(HttpStatusCode.OK, png.StatusCode);
+        Assert.Equal("image/png", png.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("max-age=2592000", png.Headers.CacheControl?.ToString());
+        var bytes = await png.Content.ReadAsByteArrayAsync();
+        Assert.EndsWith(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)), portrait);
+
+        var sample = (string)info["style_infos"]![0]!["voice_samples"]![0]!;
+        var wav = WavFile.Read(new MemoryStream(await s.Client.GetByteArrayAsync(sample)));
+        Assert.Equal(16000, wav.SampleRate);
+
+        Assert.Equal(HttpStatusCode.NotFound, (await s.Client.GetAsync("/_resources/" + new string('0', 64))).StatusCode);
+        Assert.Equal((HttpStatusCode)422, (await s.Client.GetAsync($"/speaker_info?speaker_uuid={uuid}&resource_format=png")).StatusCode);
+        var manifest = JsonNode.Parse(await s.Client.GetStringAsync("/engine_manifest"))!;
+        Assert.True((bool)manifest["supported_features"]!["return_resource_url"]!);
+    }
+
+    [Fact]
+    public async Task UserDict_AddRewriteDelete_AndTheReadingReachesTheModel()
+    {
+        await using var s = await Start();
+        int style = await StyleId(s, "alice", "v4");
+        var add = await s.Client.PostAsync("/user_dict_word?surface=VOICEVOX&pronunciation=ボイスボックス&accent_type=5&priority=7", null);
+        Assert.Equal(HttpStatusCode.OK, add.StatusCode);
+        string id = JsonNode.Parse(await add.Content.ReadAsStringAsync())!.GetValue<string>();
+        var dict = JsonNode.Parse(await s.Client.GetStringAsync("/user_dict"))!;
+        var word = dict[id]!;
+        Assert.Equal("ＶＯＩＣＥＶＯＸ", (string?)word["surface"]);   // stored in full width, as VOICEVOX does
+        Assert.Equal(7, (int)word["mora_count"]!);   // ボ・イ・ス・ボ・ッ・ク・ス
+        Assert.Equal("固有名詞", (string?)word["part_of_speech_detail_1"]);
+
+        // Half-width text matches the full-width surface; the reading is what the model gets.
+        var query = await AudioQuery(s, "VOICEVOXで読む。", style);
+        Assert.Equal("ボイスボックスで読む。", VoicevoxText.FromAccentPhrases(query["accent_phrases"]));
+        await Synthesis(s, query, style);
+        Assert.Equal("ボイスボックスで読む。", Assert.Single(s.Engine.Requests).Text);
+        // Kana input is the reading already.
+        var kana = JsonNode.Parse(await (await s.Client.PostAsync($"/accent_phrases?text={Uri.EscapeDataString("VOICEVOX")}&speaker={style}&is_kana=true", null)).Content.ReadAsStringAsync());
+        Assert.Equal("VOICEVOX", VoicevoxText.FromAccentPhrases(kana));
+
+        var put = new HttpRequestMessage(HttpMethod.Put, $"/user_dict_word/{id}?surface=VOICEVOX&pronunciation=ボイボ&accent_type=1");
+        Assert.Equal(HttpStatusCode.NoContent, (await s.Client.SendAsync(put)).StatusCode);
+        Assert.Equal("ボイボで読む。", VoicevoxText.FromAccentPhrases((await AudioQuery(s, "VOICEVOXで読む。", style))["accent_phrases"]));
+
+        Assert.Equal(HttpStatusCode.NoContent, (await s.Client.DeleteAsync($"/user_dict_word/{id}")).StatusCode);
+        Assert.Empty(JsonNode.Parse(await s.Client.GetStringAsync("/user_dict"))!.AsObject());
+        Assert.Equal((HttpStatusCode)422, (await s.Client.DeleteAsync($"/user_dict_word/{id}")).StatusCode);
+    }
+
+    [Theory]
+    [InlineData("surface=a&pronunciation=ひらがな&accent_type=0")]      // not katakana
+    [InlineData("surface=a&pronunciation=キャァ&accent_type=0")]        // two small kana in a row
+    [InlineData("surface=a&pronunciation=アイ&accent_type=3")]          // accent past the last mora
+    [InlineData("surface=a&pronunciation=アイ&accent_type=1&priority=11")]
+    [InlineData("surface=a&pronunciation=アイ&accent_type=1&word_type=ADVERB")]
+    [InlineData("surface=a,b&pronunciation=ア,イ&accent_type=1")]
+    public async Task UserDict_RefusesWhatVoicevoxRefuses(string query)
+    {
+        await using var s = await Start();
+        Assert.Equal((HttpStatusCode)422, (await s.Client.PostAsync("/user_dict_word?" + query, null)).StatusCode);
+        Assert.Empty(JsonNode.Parse(await s.Client.GetStringAsync("/user_dict"))!.AsObject());
+    }
+
+    [Fact]
+    public async Task UserDict_ImportAsTheEditorSyncsIt()
+    {
+        await using var s = await Start();
+        string id = Guid.NewGuid().ToString();
+        JsonObject Word(string pronunciation) => new()
+        {
+            ["surface"] = "ｔｅｓｔ", ["priority"] = 5, ["context_id"] = 1348, ["part_of_speech"] = "名詞",
+            ["part_of_speech_detail_1"] = "固有名詞", ["part_of_speech_detail_2"] = "一般", ["part_of_speech_detail_3"] = "*",
+            ["inflectional_type"] = "*", ["inflectional_form"] = "*", ["stem"] = "*", ["yomi"] = pronunciation,
+            ["pronunciation"] = pronunciation, ["accent_type"] = 1, ["mora_count"] = 3, ["accent_associative_rule"] = "*",
+        };
+        var r = await s.PostJsonAsync("/import_user_dict?override=true", new JsonObject { [id] = Word("テスト") }.ToJsonString());
+        Assert.Equal(HttpStatusCode.NoContent, r.StatusCode);
+        // Without override an existing word stays.
+        await s.PostJsonAsync("/import_user_dict?override=false", new JsonObject { [id] = Word("テストー") }.ToJsonString());
+        Assert.Equal("テスト", (string?)JsonNode.Parse(await s.Client.GetStringAsync("/user_dict"))![id]!["pronunciation"]);
+        await s.PostJsonAsync("/import_user_dict?override=true", new JsonObject { [id] = Word("テストー") }.ToJsonString());
+        Assert.Equal("テストー", (string?)JsonNode.Parse(await s.Client.GetStringAsync("/user_dict"))![id]!["pronunciation"]);
+
+        Assert.Equal((HttpStatusCode)422, (await s.PostJsonAsync("/import_user_dict?override=true", new JsonObject { ["not-a-uuid"] = Word("テスト") }.ToJsonString())).StatusCode);
+    }
+
+    [Fact]
+    public void UserDict_IsKeptInItsFile_AndLongerWordsWin()
+    {
+        string file = Path.Combine(Path.GetTempPath(), "irodori-server-tests", Guid.NewGuid().ToString("N"), "dict.json");
+        try
+        {
+            var dict = new VoicevoxUserDict(file);
+            dict.Add("東京", "トーキョー", 0, null, null);
+            dict.Add("東京都", "トーキョート", 0, "COMMON_NOUN", 3);
+            var again = new VoicevoxUserDict(file);
+            Assert.Null(again.LoadError);
+            Assert.Equal(2, again.Read().Count);
+            Assert.Equal("トーキョートと、トーキョー駅", again.Apply("東京都と、東京駅"));
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(file)!, recursive: true);
+        }
+    }
+
+    [Fact]
     public void GeneratedIcon_IsAPng()
     {
         var png = PngImage.VoiceIcon(12345, 64);

@@ -28,12 +28,15 @@ if (voicevox)
 // The engine's settings (its settings page, GET /setting): the quality applies to each synthesis, the rest to the
 // options the model loads with, here before it loads.
 IrodoriTts.Server.Voicevox.VoicevoxSettingsStore? voicevoxSettings = null;
+IrodoriTts.Server.Voicevox.VoicevoxUserDict? voicevoxUserDict = null;
 List<string> voicevoxNotes = [];
 var discreteWebGpuOnce = new Lazy<bool>(HasDiscreteWebGpu);
 if (voicevox)
 {
     voicevoxSettings = new(Path.Combine(VoicevoxDataDir(), "voicevox-settings.json"));
     if (voicevoxSettings.LoadError is string loadError) Console.WriteLine($"[voicevox] {loadError}");
+    voicevoxUserDict = new(Path.Combine(VoicevoxDataDir(), "voicevox-user-dict.json"));
+    if (voicevoxUserDict.LoadError is string dictError) Console.WriteLine($"[voicevox] {dictError}");
     bool useGpu = opts.ContainsKey("use_gpu");
     bool discreteWebGpu = useGpu && discreteWebGpuOnce.Value;
     voicevoxNotes = IrodoriTts.Server.Voicevox.VoicevoxStartup.Apply(opts, voicevoxSettings.Running, useGpu,
@@ -280,6 +283,7 @@ try
             EngineVersion = EngineVersion(),
             SupportedDevices = SupportedDevices,
             Settings = voicevoxSettings!,
+            UserDict = voicevoxUserDict!,
             UseGpu = opts.ContainsKey("use_gpu"),
             HasDiscreteWebGpu = () => discreteWebGpuOnce.Value,
             StartupNotes = voicevoxNotes,

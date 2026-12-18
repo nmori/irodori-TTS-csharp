@@ -71,7 +71,7 @@
         },
         "return_resource_url": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "キャラクター情報のリソースをURLで返送"
         },
         "apply_katakana_english": {
