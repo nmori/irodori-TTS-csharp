@@ -24,6 +24,12 @@ public sealed class VoicevoxOptions
     /// <summary>The user dictionary (kept in memory only unless a file is given).</summary>
     public VoicevoxUserDict UserDict { get; init; } = new(null);
 
+    /// <summary>
+    /// The English-to-katakana model (manifest: apply_katakana_english), loading in the background at start-up; null
+    /// (or a null result: it could not be fetched) leaves English words as they are.
+    /// </summary>
+    public Task<IrodoriTts.Text.Kanalizer?>? Kanalizer { get; init; }
+
     /// <summary>Started in VOICEVOX's GPU mode (--use_gpu).</summary>
     public bool UseGpu { get; init; }
 
@@ -219,10 +225,23 @@ internal static class VoicevoxApi
             return Results.Json(EngineOf(style) is not { } engine || ServerApp.IsReady(engine));
         });
 
-        app.MapPost("/audio_query", (HttpRequest r) =>
+        // The text as the model should read it: the user dictionary's readings, then (enable_katakana_english,
+        // VOICEVOX ENGINE's default: on) English words in katakana, which the model reads far more reliably than
+        // the letters. The model loads at start-up; a query that comes before it is ready waits a little for it.
+        async Task<string> Reading(HttpRequest r, string text)
+        {
+            text = vv.UserDict.Apply(text);
+            bool english = !r.Query["enable_katakana_english"].ToString().Equals("false", StringComparison.OrdinalIgnoreCase);
+            if (!english || vv.Kanalizer is not { } loading || !text.Any(c => c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= 'Ａ' and <= 'Ｚ' or >= 'ａ' and <= 'ｚ'))
+                return text;
+            await Task.WhenAny(loading, Task.Delay(TimeSpan.FromSeconds(10)));
+            return loading.IsCompletedSuccessfully && loading.Result is { } kanalizer ? IrodoriTts.Text.KatakanaEnglish.Apply(text, kanalizer) : text;
+        }
+
+        app.MapPost("/audio_query", async (HttpRequest r) =>
         {
             if (StyleIdOf(r) is not int id || FindStyle(id) is null) return Detail(404, "該当するスタイルが見つかりません。");
-            var phrases = VoicevoxText.ToAccentPhrases(vv.UserDict.Apply(r.Query["text"].ToString()));
+            var phrases = VoicevoxText.ToAccentPhrases(await Reading(r, r.Query["text"].ToString()));
             return Results.Json(new JsonObject
             {
                 ["accent_phrases"] = phrases,
@@ -240,12 +259,12 @@ internal static class VoicevoxApi
             });
         });
 
-        app.MapPost("/accent_phrases", (HttpRequest r) =>
+        app.MapPost("/accent_phrases", async (HttpRequest r) =>
         {
             if (StyleIdOf(r) is not int id || FindStyle(id) is null) return Detail(404, "該当するスタイルが見つかりません。");
             bool isKana = r.Query["is_kana"].ToString().Equals("true", StringComparison.OrdinalIgnoreCase);
             string text = r.Query["text"].ToString();
-            return Results.Json(VoicevoxText.ToAccentPhrases(isKana ? text : vv.UserDict.Apply(text), isKana));
+            return Results.Json(VoicevoxText.ToAccentPhrases(isKana ? text : await Reading(r, text), isKana));
         });
 
         // Pitch and lengths are the model's own: the phrases go back unchanged.

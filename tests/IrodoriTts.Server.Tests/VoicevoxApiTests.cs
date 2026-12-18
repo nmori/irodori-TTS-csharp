@@ -634,6 +634,34 @@ public class VoicevoxApiTests
     }
 
     [Fact]
+    public async Task KatakanaEnglish_ReadsEnglishWords_UnlessTurnedOff()
+    {
+        string model = Path.Combine(IrodoriTts.IO.HuggingFaceHub.CacheRoot, IrodoriTts.Text.Kanalizer.Repo.Replace('/', Path.DirectorySeparatorChar),
+            IrodoriTts.Text.Kanalizer.Revision, IrodoriTts.Text.Kanalizer.FileName.Replace('/', Path.DirectorySeparatorChar));
+        Assert.SkipWhen(!File.Exists(model), "The kanalizer model is not in the Hugging Face cache.");
+        await using var s = await TestServer.StartAsync(
+            prepareVoices: dir => TestServer.WriteWav(Path.Combine(dir, "alice.wav")),
+            voicevox: new VoicevoxOptions
+            {
+                LicenseDir = Path.Combine(AppContext.BaseDirectory, "no-such-dir"),
+                Kanalizer = Task.FromResult<IrodoriTts.Text.Kanalizer?>(new IrodoriTts.Text.Kanalizer(model)),
+            });
+        int style = await StyleId(s, "alice", "v4");
+        string Read(JsonNode? phrases) => VoicevoxText.FromAccentPhrases(phrases);
+        Assert.Equal("今日はグーグルで検索。", Read((await AudioQuery(s, "今日はGoogleで検索。", style))["accent_phrases"]));
+        var r = await s.Client.PostAsync($"/audio_query?text={Uri.EscapeDataString("今日はGoogleで検索。")}&speaker={style}&enable_katakana_english=false", null);
+        Assert.Equal("今日はGoogleで検索。", Read(JsonNode.Parse(await r.Content.ReadAsStringAsync())!["accent_phrases"]));
+        r = await s.Client.PostAsync($"/accent_phrases?text={Uri.EscapeDataString("Slackに投稿")}&speaker={style}", null);
+        Assert.Equal("スラックに投稿", Read(JsonNode.Parse(await r.Content.ReadAsStringAsync())));
+
+        // A word of the user dictionary keeps its reading.
+        await s.Client.PostAsync("/user_dict_word?surface=Google&pronunciation=ゴーグル&accent_type=1", null);
+        Assert.Equal("今日はゴーグルで検索。", Read((await AudioQuery(s, "今日はGoogleで検索。", style))["accent_phrases"]));
+        var manifest = JsonNode.Parse(await s.Client.GetStringAsync("/engine_manifest"))!;
+        Assert.True((bool)manifest["supported_features"]!["apply_katakana_english"]!);
+    }
+
+    [Fact]
     public void GeneratedIcon_IsAPng()
     {
         var png = PngImage.VoiceIcon(12345, 64);

@@ -8,6 +8,8 @@ irodori-tts-server.exe / irodori-tts-server.dll / irodori-tts.exe / irodori-tts.
     Irodori-TTS-csharp                   MIT License          Irodori-TTS-csharp_MIT.txt
     https://github.com/nmori/irodori-TTS-csharp
     （Irodori-TTS / Irodori-TTS-Server（Aratako, MIT License）の推論部分の移植を含みます）
+    （VOICEVOX 版の英単語のカタカナ読みに、kanalizer（VOICEVOX, MIT License, kanalizer_MIT.txt）の推論部分の移植を含みます。
+      https://github.com/VOICEVOX/kanalizer）
 
 TorchSharp.dll / LibTorchSharp.dll
     TorchSharp (.NET Foundation)         MIT License          TorchSharp_MIT.txt
@@ -70,6 +72,8 @@ voices\*.wav（女声1〜6, 男声1〜4）
     Aratako/Irodori-TTS-v4-Large(-Quantized)
         Google の T5Gemma 2 を含むため、Gemma の利用規約（Gemma Terms of Use / Prohibited Use Policy）にも従います。
         各モデルの Hugging Face のページにある GEMMA_TERMS_OF_USE.md などを確認してください
+    VOICEVOX/kanalizer-model（VOICEVOX 版で英単語をカタカナ読みにするモデル、約 4 MB）
+        MIT License（kanalizer_MIT.txt）
     CUDA 版 LibTorch（NVIDIA の PC で初回に取得。nuget.org の libtorch-cuda-12.8-win-x64）
         PyTorch の BSD-3-Clause と NVIDIA の CUDA / cuDNN の再頒布条件に従います
     ffmpeg（response_format "mp3" / "aac" のときだけ、PATH にあるもの、または IRODORI_FFMPEG を別のプロセスとして実行します。

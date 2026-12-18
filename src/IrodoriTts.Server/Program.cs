@@ -29,6 +29,7 @@ if (voicevox)
 // options the model loads with, here before it loads.
 IrodoriTts.Server.Voicevox.VoicevoxSettingsStore? voicevoxSettings = null;
 IrodoriTts.Server.Voicevox.VoicevoxUserDict? voicevoxUserDict = null;
+Task<IrodoriTts.Text.Kanalizer?>? voicevoxKanalizer = null;
 List<string> voicevoxNotes = [];
 var discreteWebGpuOnce = new Lazy<bool>(HasDiscreteWebGpu);
 if (voicevox)
@@ -37,6 +38,21 @@ if (voicevox)
     if (voicevoxSettings.LoadError is string loadError) Console.WriteLine($"[voicevox] {loadError}");
     voicevoxUserDict = new(Path.Combine(VoicevoxDataDir(), "voicevox-user-dict.json"));
     if (voicevoxUserDict.LoadError is string dictError) Console.WriteLine($"[voicevox] {dictError}");
+    // English words → katakana (kanalizer, ~4 MB, fetched once): the model reads them far better that way.
+    voicevoxKanalizer = Task.Run<IrodoriTts.Text.Kanalizer?>(async () =>
+    {
+        try
+        {
+            string path = await IrodoriTts.IO.HuggingFaceHub.DownloadAsync(IrodoriTts.Text.Kanalizer.Repo, IrodoriTts.Text.Kanalizer.FileName,
+                IrodoriTts.Text.Kanalizer.Revision);
+            return new IrodoriTts.Text.Kanalizer(path);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[voicevox] English words are read as written: the katakana model could not be loaded ({ex.GetBaseException().Message})");
+            return null;
+        }
+    });
     bool useGpu = opts.ContainsKey("use_gpu");
     bool discreteWebGpu = useGpu && discreteWebGpuOnce.Value;
     voicevoxNotes = IrodoriTts.Server.Voicevox.VoicevoxStartup.Apply(opts, voicevoxSettings.Running, useGpu,
@@ -284,6 +300,7 @@ try
             SupportedDevices = SupportedDevices,
             Settings = voicevoxSettings!,
             UserDict = voicevoxUserDict!,
+            Kanalizer = voicevoxKanalizer,
             UseGpu = opts.ContainsKey("use_gpu"),
             HasDiscreteWebGpu = () => discreteWebGpuOnce.Value,
             StartupNotes = voicevoxNotes,

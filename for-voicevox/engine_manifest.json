@@ -76,7 +76,7 @@
         },
         "apply_katakana_english": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "未知の英単語をカタカナ読みに変換"
         },
         "streaming_synthesis": {
