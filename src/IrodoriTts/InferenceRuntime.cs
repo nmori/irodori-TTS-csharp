@@ -629,6 +629,25 @@ public sealed class InferenceRuntime : IDisposable
         }
         foreach (var m in messages.Skip(before)) Log(m);
         Stage("prepare_reference");
+        if (req.Morph is { } morph && cfg.UseSpeakerConditionResolved)
+        {
+            // The two speakers' conditions blended into one, used as a speaker embedding from here on.
+            if (speakerOverride is null && (refLatent is null || refMask is null)) throw new ArgumentException("Morphing needs a speaker reference.");
+            var (stateA, maskA) = speakerOverride is not null ? (speakerOverride, speakerOverrideMask!) : _model.EncodeSpeaker(refLatent!, refMask!);
+            var target = morph.TargetOf(req);
+            var targetMessages = new List<string>();
+            var (stateB, maskB) = LoadSpeakerEmbedding(target, 1, targetMessages);
+            if (stateB is null)
+            {
+                var (latentB, latentMaskB) = LoadReferenceLatent(target, 1, targetMessages);
+                if (latentB is null || latentMaskB is null) throw new ArgumentException("Morphing needs a reference for the second speaker.");
+                (stateB, maskB) = _model.EncodeSpeaker(latentB, latentMaskB);
+            }
+            (speakerOverride, speakerOverrideMask) = SpeakerMorphing.Blend(stateA, maskA, stateB, maskB!, morph.Rate, numCandidates);
+            refLatent = refMask = null;
+            Info($"info: morphing the speaker {morph.Rate:F2} of the way to a second speaker.");
+            Stage("morph_speaker");
+        }
 
         int hop = _codec.HopLength;
         int sr = _codec.SampleRate;

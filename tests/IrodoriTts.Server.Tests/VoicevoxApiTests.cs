@@ -634,6 +634,49 @@ public class VoicevoxApiTests
     }
 
     [Fact]
+    public async Task MorphableTargets_AreTheStylesOfTheSameModel()
+    {
+        await using var s = await Start(new Dictionary<string, ISpeechEngine> { ["irodori-tts-v5"] = new FakeEngine() });
+        int aliceV4 = await StyleId(s, "alice", "v4"), bobV4 = await StyleId(s, "bob", "v4"), bobV5 = await StyleId(s, "bob", "v5");
+        var r = await s.PostJsonAsync("/morphable_targets", $"[{aliceV4}]");
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        var targets = JsonNode.Parse(await r.Content.ReadAsStringAsync())!.AsArray()[0]!;
+        Assert.True((bool)targets[bobV4.ToString()]!["is_morphable"]!);
+        Assert.True((bool)targets[aliceV4.ToString()]!["is_morphable"]!);
+        Assert.False((bool)targets[bobV5.ToString()]!["is_morphable"]!);
+        Assert.Equal(HttpStatusCode.NotFound, (await s.PostJsonAsync("/morphable_targets", "[987654]")).StatusCode);
+
+        var speaker = (await Speakers(s)).First(x => (string)x!["name"]! == "alice")!;
+        Assert.Equal("ALL", (string?)speaker["supported_features"]!["permitted_synthesis_morphing"]);
+    }
+
+    [Fact]
+    public async Task SynthesisMorphing_GivesTheModelTheSecondSpeaker()
+    {
+        await using var s = await Start(new Dictionary<string, ISpeechEngine> { ["irodori-tts-v5"] = new FakeEngine() });
+        int alice = await StyleId(s, "alice", "v4"), bob = await StyleId(s, "bob", "v4"), bobV5 = await StyleId(s, "bob", "v5");
+        var query = await AudioQuery(s, "こんにちは。", alice);
+        var r = await s.PostJsonAsync($"/synthesis_morphing?base_speaker={alice}&target_speaker={bob}&morph_rate=0.25", query.ToJsonString());
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        Assert.Equal("audio/wav", r.Content.Headers.ContentType?.MediaType);
+        var req = Assert.Single(s.Engine.Requests);
+        Assert.EndsWith("alice.wav", Assert.Single(req.RefWavs!));
+        Assert.NotNull(req.Morph);
+        Assert.Equal(0.25, req.Morph!.Rate);
+        Assert.EndsWith("bob.wav", Assert.Single(req.Morph.RefWavs!));
+        var target = req.Morph.TargetOf(req);
+        Assert.EndsWith("bob.wav", Assert.Single(target.RefWavs!));
+        Assert.Null(target.Morph);
+
+        string Url(object b, object t, object rate) => $"/synthesis_morphing?base_speaker={b}&target_speaker={t}&morph_rate={rate}";
+        Assert.Equal(HttpStatusCode.BadRequest, (await s.PostJsonAsync(Url(alice, bobV5, 0.5), query.ToJsonString())).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await s.PostJsonAsync(Url(alice, 987654, 0.5), query.ToJsonString())).StatusCode);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await s.PostJsonAsync(Url(alice, bob, 1.5), query.ToJsonString())).StatusCode);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await s.PostJsonAsync(Url(alice, bob, 0.5), "[]")).StatusCode);
+        Assert.Single(s.Engine.Requests);
+    }
+
+    [Fact]
     public async Task KatakanaEnglish_ReadsEnglishWords_UnlessTurnedOff()
     {
         string model = Path.Combine(IrodoriTts.IO.HuggingFaceHub.CacheRoot, IrodoriTts.Text.Kanalizer.Repo.Replace('/', Path.DirectorySeparatorChar),

@@ -162,7 +162,8 @@ internal static class VoicevoxApi
                 ["type"] = "streaming_talk",
             }).ToArray()),
             ["version"] = vv.EngineVersion,
-            ["supported_features"] = new JsonObject { ["permitted_synthesis_morphing"] = "NOTHING" },
+            // Any two styles of the same model morph (see /morphable_targets).
+            ["supported_features"] = new JsonObject { ["permitted_synthesis_morphing"] = "ALL" },
         }).ToArray())));
 
         // resource_format=url (manifest: return_resource_url): the pictures and samples as /_resources/<sha256> URLs,
@@ -338,16 +339,60 @@ internal static class VoicevoxApi
         app.MapGet("/presets", () => Results.Json(new JsonArray()));
         MapUserDict(app, vv.UserDict, o);
 
+        // Morphing (manifest: synthesis_morphing): two styles morph when the same model speaks them; the speakers'
+        // conditions are blended inside the model (see SpeakerMorph), so styles of different models cannot.
         app.MapPost("/morphable_targets", async (HttpRequest r) =>
         {
             if (await JsonNode.ParseAsync(r.Body) is not JsonArray ids) return Detail(422, "スタイル ID のリストを送ってください。");
-            var all = Speakers().SelectMany(s => s.Styles).Select(s => s.Id).ToList();
-            return Results.Json(new JsonArray(ids.Select(_ =>
+            var all = Speakers().SelectMany(s => s.Styles).ToList();
+            var answer = new JsonArray();
+            foreach (var node in ids)
             {
+                if (node is not JsonValue v || !v.TryGetValue<int>(out int baseId) || all.FirstOrDefault(s => s.Id == baseId) is not { } baseStyle)
+                    return Detail(404, $"該当するスタイルが見つかりません: {node?.ToJsonString()}");
                 var targets = new JsonObject();
-                foreach (var target in all) targets[target.ToString(CultureInfo.InvariantCulture)] = new JsonObject { ["is_morphable"] = false };
-                return (JsonNode)targets;
-            }).ToArray()));
+                foreach (var target in all)
+                    targets[target.Id.ToString(CultureInfo.InvariantCulture)] = new JsonObject { ["is_morphable"] = target.ModelId == baseStyle.ModelId };
+                answer.Add(targets);
+            }
+            return Results.Json(answer);
+        });
+
+        app.MapPost("/synthesis_morphing", async (HttpContext ctx) =>
+        {
+            var q = ctx.Request.Query;
+            static int? Id(string value) => int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int id) ? id : null;
+            if (Id(q["base_speaker"].ToString()) is not int baseId || FindStyle(baseId) is not { } baseStyle
+                || Id(q["target_speaker"].ToString()) is not int targetId || FindStyle(targetId) is not { } targetStyle)
+                return Detail(404, "該当するスタイルが見つかりません。");
+            if (!double.TryParse(q["morph_rate"].ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double rate) || !(rate is >= 0 and <= 1))
+                return Detail(422, "morph_rate には 0.0〜1.0 を指定してください。");
+            if (baseStyle.ModelId != targetStyle.ModelId) return Detail(400, "指定されたスタイルペアでのモーフィングはできません");
+            JsonObject? query;
+            try
+            {
+                query = await JsonNode.ParseAsync(ctx.Request.Body) as JsonObject;
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                query = null;
+            }
+            if (query is null) return Detail(422, "AudioQuery を JSON で送ってください。");
+            var (job, error) = Plan(ctx, baseStyle, query);
+            if (job is null) return error!;
+            if (job.Request is { } req)
+            {
+                var morphed = req.Clone();
+                var voice = targetStyle.Voice;
+                morphed.Morph = voice.RefEmbed is not null ? new SpeakerMorph(rate, RefEmbed: voice.RefEmbed)
+                    : voice.RefLatents.Count > 0 ? new SpeakerMorph(rate, RefLatents: voice.RefLatents.ToList())
+                    : new SpeakerMorph(rate, RefWavs: voice.RefWavs.ToList());
+                job = job with { Request = morphed };
+            }
+            var (speech, speechRate, failed) = await Speech(ctx, job);
+            if (failed is not null) return failed;
+            var (mono, finishError) = Finish(job, speech, speechRate);
+            return finishError ?? Results.File(Wav(job.Stereo ? [mono, mono] : [mono], job.OutputRate), "audio/wav");
         });
 
         async Task<IResult> Synthesis(HttpContext ctx)

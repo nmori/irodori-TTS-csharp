@@ -506,6 +506,26 @@ public sealed class InferenceRuntimeV5 : IDisposable
         var voiceState = _model.EncodeVoice(ToDevice(vIds), voiceMaskT);
         var styleState = _model.EncodeStyle(ToDevice(sIds), styleMaskT);
         var (speakerState, speakerMask) = embedding ?? _model.EncodeSpeaker(refLatent, refMask);
+        if (req.Morph is { } morph)
+        {
+            // The two speakers' conditions blended into one (see SpeakerMorphing).
+            if (!UsesSpeaker(req)) throw new ArgumentException("Morphing needs a speaker reference.");
+            var target = morph.TargetOf(req);
+            var targetMessages = new List<string>();
+            Tensor stateB, maskB;
+            if (LoadSpeakerEmbedding(target, 1, targetMessages) is { } targetEmbedding)
+            {
+                (stateB, maskB) = targetEmbedding;
+            }
+            else
+            {
+                var (latentB, latentMaskB) = LoadReferenceLatent(target, 1, targetMessages);
+                (stateB, maskB) = _model.EncodeSpeaker(latentB, latentMaskB);
+            }
+            (speakerState, speakerMask) = SpeakerMorphing.Blend(speakerState, speakerMask, stateB, maskB, morph.Rate, numCandidates);
+            Info($"info: morphing the speaker {morph.Rate:F2} of the way to a second speaker.");
+            Stage("morph_speaker");
+        }
         // A fresh request has no preceding audio: one masked placeholder frame, and the target starts at frame 0.
         var (prefix, prefixMask, prefixPositions, targetStart) = _model.EncodePrefix(
             torch.zeros(new long[] { numCandidates, 1, cfg.LatentDim }, dtype: _model.DType, device: _modelDevice),

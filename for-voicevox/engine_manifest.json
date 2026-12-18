@@ -56,7 +56,7 @@
         },
         "synthesis_morphing": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "2種類のスタイルでモーフィングした音声を合成"
         },
         "sing": {
