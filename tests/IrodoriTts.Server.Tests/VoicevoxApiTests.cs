@@ -456,6 +456,111 @@ public class VoicevoxApiTests
         }
     }
 
+    private static async Task<AudioData> SynthesisWav(TestServer s, JsonObject query, int style, string extra = "")
+    {
+        var r = await s.PostJsonAsync($"/synthesis?speaker={style}{extra}", query.ToJsonString());
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        return WavFile.Read(new MemoryStream(await r.Content.ReadAsByteArrayAsync()));
+    }
+
+    private static double MedianF0(AudioData wav, double fromSeconds, double toSeconds)
+    {
+        var track = Prosody.EstimateF0(wav.Samples[0], wav.SampleRate);
+        var hz = track.Hz.Where((h, i) => h > 0 && i * track.Hop >= fromSeconds * wav.SampleRate && i * track.Hop < toSeconds * wav.SampleRate)
+            .OrderBy(h => h).ToList();
+        return hz.Count == 0 ? 0 : hz[hz.Count / 2];
+    }
+
+    [Fact]
+    public async Task PitchScale_MovesTheF0AsVoicevoxDoes()
+    {
+        await using var s = await Start();
+        int style = await StyleId(s, "alice", "v4");
+        var query = await AudioQuery(s, "テスト。", style);
+        query["prePhonemeLength"] = 0;
+        query["postPhonemeLength"] = 0;
+        Assert.InRange(MedianF0(await SynthesisWav(s, query, style), 0.1, 0.4), 435, 445);   // the fake engine's 440 Hz
+
+        query["pitchScale"] = 0.1;   // log F0 × 2^0.1
+        var wav = await SynthesisWav(s, query, style);
+        Assert.Equal(24000, wav.Length);   // the timing is kept
+        double expected = Math.Exp(Math.Log(440) * Math.Pow(2, 0.1));
+        Assert.InRange(MedianF0(wav, 0.1, 0.4), expected * 0.97, expected * 1.03);
+
+        // A flat tone has no intonation to scale.
+        query["pitchScale"] = 0;
+        query["intonationScale"] = 2.0;
+        Assert.InRange(MedianF0(await SynthesisWav(s, query, style), 0.1, 0.4), 435, 445);
+    }
+
+    [Fact]
+    public async Task InterrogativeUpspeak_RaisesTheEndOfAQuestion()
+    {
+        await using var s = await Start();
+        int style = await StyleId(s, "alice", "v4");
+        var query = await AudioQuery(s, "そうですか？", style);
+        Assert.True((bool)query["accent_phrases"]![0]!["is_interrogative"]!);
+        query["prePhonemeLength"] = 0;
+        query["postPhonemeLength"] = 0;
+        var off = await SynthesisWav(s, query, style, "&enable_interrogative_upspeak=false");
+        Assert.InRange(MedianF0(off, 0.4, 0.5), 435, 445);
+        var on = await SynthesisWav(s, query, style, "&enable_interrogative_upspeak=true");
+        Assert.InRange(MedianF0(on, 0.1, 0.3), 435, 445);
+        Assert.InRange(MedianF0(on, 0.46, 0.5), 440 * 1.15, 440 * Math.Exp(0.3) * 1.03);
+        Assert.Equal(off.Length, on.Length);
+    }
+
+    [Fact]
+    public async Task PauseLength_SetsThePauseBetweenSentences()
+    {
+        await using var s = await Start();
+        int style = await StyleId(s, "alice", "v4");
+        // Two sentences long enough to be synthesized apart: the fake engine gives 0.5 s for each, with no silence.
+        var query = await AudioQuery(s, new string('あ', 85) + "。" + new string('い', 85) + "。", style);
+        query["prePhonemeLength"] = 0;
+        query["postPhonemeLength"] = 0;
+        Assert.Equal(48000, (await SynthesisWav(s, query, style)).Length);
+
+        query["pauseLength"] = 0.3;
+        var wav = await SynthesisWav(s, query, style);
+        Assert.InRange(wav.Length, 48000 * 1.3 - 2, 48000 * 1.3 + 2);
+        Assert.True(wav.Samples[0].Skip(24000 + 480).Take(14400 - 960).All(x => x == 0));   // the pause is silent
+
+        query["pauseLengthScale"] = 2.0;    // after pauseLength, and both before speedScale (VOICEVOX's order)
+        query["speedScale"] = 2.0;
+        wav = await SynthesisWav(s, query, style);
+        Assert.InRange(wav.Length, 48000 * 1.3 - 2, 48000 * 1.3 + 2);
+
+        query["pauseLength"] = null;   // the model's own pause (none here) × 2 is still none
+        Assert.Equal(48000, (await SynthesisWav(s, query, style)).Length);
+    }
+
+    [Theory]
+    [InlineData("pitchScale", 1.5)]
+    [InlineData("intonationScale", -0.1)]
+    [InlineData("pauseLengthScale", 11.0)]
+    [InlineData("pauseLength", 31.0)]
+    public async Task OutOfRangeProsody_Is422(string key, double value)
+    {
+        await using var s = await Start();
+        int style = await StyleId(s, "alice", "v4");
+        var query = await AudioQuery(s, "テスト。", style);
+        query[key] = value;
+        Assert.Equal((HttpStatusCode)422, (await Synthesis(s, query, style)).StatusCode);
+    }
+
+    [Fact]
+    public void PauseMatching_PairsPausesWithTheSilencesInOrder()
+    {
+        // Three phrases of equal length; silences at 1/3 and 2/3 of the speech, and a breath inside the first phrase.
+        var phrases = new[] { new VoicevoxPhrase(10, true, false), new VoicevoxPhrase(10, true, false), new VoicevoxPhrase(10, true, false) };
+        var gaps = new List<(int, int)> { (4000, 5000), (31000, 36000), (64000, 70000) };
+        var matched = VoicevoxProsody.MatchPauses(phrases, gaps, (0, 100000), 48000);
+        Assert.Equal((31000, 36000), matched[0]);
+        Assert.Equal((64000, 70000), matched[1]);
+        Assert.Null(matched[2]);   // the last phrase's pause is after the speech
+    }
+
     [Fact]
     public void GeneratedIcon_IsAPng()
     {

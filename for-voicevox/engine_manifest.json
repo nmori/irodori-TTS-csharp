@@ -31,12 +31,12 @@
         },
         "adjust_pitch_scale": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "全体の音高の調整"
         },
         "adjust_intonation_scale": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "全体の抑揚の調整"
         },
         "adjust_volume_scale": {
@@ -46,12 +46,12 @@
         },
         "adjust_pause_length": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "句読点などの無音時間の調整"
         },
         "interrogative_upspeak": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "疑問文の自動調整"
         },
         "synthesis_morphing": {

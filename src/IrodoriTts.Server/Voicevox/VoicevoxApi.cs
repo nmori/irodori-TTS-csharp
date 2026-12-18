@@ -35,14 +35,16 @@ public sealed class VoicevoxOptions
 }
 
 /// <summary>
-/// The part of the VOICEVOX ENGINE HTTP API that the VOICEVOX editor uses for talk (no singing, morphing, user
-/// dictionary or library management), on top of the same engines and voices folder as /v1/audio/speech:
+/// The part of the VOICEVOX ENGINE HTTP API that the VOICEVOX editor uses for talk (no singing), on top of the same
+/// engines and voices folder as /v1/audio/speech:
 /// <list type="bullet">
 /// <item>each voice of the voices folder is a speaker, and each served model one of its styles;</item>
-/// <item>/audio_query carries the sentence in its accent phrases (see <see cref="VoicevoxText"/>);</item>
-/// <item>/synthesis reads it back, synthesizes it and applies speedScale, volumeScale, the leading and trailing
-///   silence, outputSamplingRate and outputStereo (pitch, intonation and per-mora edits are not supported, and the
-///   manifest says so, so the editor greys them out).</item>
+/// <item>/audio_query carries the sentence in its accent phrases (see <see cref="VoicevoxText"/>), with the user
+///   dictionary's readings put in;</item>
+/// <item>/synthesis reads it back, synthesizes it and applies speedScale, pitchScale, intonationScale, the question
+///   rise, the pauses (see <see cref="VoicevoxProsody"/>), volumeScale, the leading and trailing silence,
+///   outputSamplingRate and outputStereo. Per-mora pitch and lengths are not supported (the model has no morae), and
+///   the manifest says so, so the editor greys them out.</item>
 /// </list>
 /// </summary>
 internal static class VoicevoxApi
@@ -346,8 +348,12 @@ internal static class VoicevoxApi
                 return ([], Detail(422, $"outputSamplingRate {rateValue.ToString(CultureInfo.InvariantCulture)} には対応していません（{string.Join(" / ", OutputSampleRates)} Hz）。"));
             int outputRate = (int)rateValue;
             bool stereo = query["outputStereo"] is JsonValue sv && sv.TryGetValue<bool>(out var b) && b;
+            if (Prosody(ctx.Request, query, speed) is not { } prosody)
+                return ([], Detail(422, $"pitchScale は -1〜1、intonationScale と pauseLengthScale は 0〜{MaxScale}、pauseLength は null か 0〜{MaxSilenceSeconds} 秒で指定してください。"));
+            var phrases = VoicevoxProsody.Phrases(query["accent_phrases"]);
 
             var audio = new List<float>();
+            var joins = new List<int>();
             int rate = SampleRate;
             string steps = "default";
             var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -387,6 +393,7 @@ internal static class VoicevoxApi
                         var r = req.Clone();
                         r.Text = piece;
                         var result = await Task.Run(() => engine.Synthesize(r));
+                        if (audio.Count > 0) joins.Add(audio.Count);
                         audio.AddRange(result.Audio);
                         rate = result.SampleRate;
                     }
@@ -406,9 +413,21 @@ internal static class VoicevoxApi
                 }
             }
 
-            var mono = new float[(int)Math.Round(pre * rate) + audio.Count + (int)Math.Round(post * rate)];
+            float[] speech = [.. audio];
+            if (VoicevoxProsody.Changes(prosody, phrases))
+            {
+                try
+                {
+                    speech = await Task.Run(() => VoicevoxProsody.Apply(speech, rate, phrases, joins, prosody));
+                }
+                catch (ArgumentException ex)
+                {
+                    return ([], Detail(422, ex.Message));
+                }
+            }
+            var mono = new float[(int)Math.Round(pre * rate) + speech.Length + (int)Math.Round(post * rate)];
             int at = (int)Math.Round(pre * rate);
-            for (int i = 0; i < audio.Count; i++) mono[at + i] = (float)(audio[i] * volume);
+            for (int i = 0; i < speech.Length; i++) mono[at + i] = (float)(speech[i] * volume);
             if (outputRate != rate)
             {
                 try
@@ -421,9 +440,38 @@ internal static class VoicevoxApi
                 }
             }
             o.Log($"[voicevox] style={style.Id} ({style.Voice.Id} / {style.ModelId}) chars={text.Length} " +
-                  $"steps={steps} audio={audio.Count / (double)rate:F2}s took={sw.Elapsed.TotalSeconds:F2}s");
+                  $"steps={steps} audio={speech.Length / (double)rate:F2}s took={sw.Elapsed.TotalSeconds:F2}s");
             return (Wav(stereo ? [mono, mono] : [mono], outputRate), null);
         }
+    }
+
+    /// <summary>Largest intonationScale / pauseLengthScale accepted (the editor's sliders end at 2).</summary>
+    public const double MaxScale = 10;
+
+    /// <summary>
+    /// The pitch, intonation, question-rise and pause settings of a query; null when one is out of range.
+    /// enable_interrogative_upspeak is a query parameter of the synthesis (VOICEVOX ENGINE's default: on).
+    /// </summary>
+    internal static VoicevoxProsodySettings? Prosody(HttpRequest r, JsonObject query, double speed)
+    {
+        static double Num(JsonNode? node, double fallback) =>
+            node is JsonValue v && v.TryGetValue<double>(out var d) ? d : fallback;
+        double pitch = Num(query["pitchScale"], 0), intonation = Num(query["intonationScale"], 1), pauseScale = Num(query["pauseLengthScale"], 1);
+        double? pause = query["pauseLength"] is JsonValue pv && pv.TryGetValue<double>(out var p) ? p : null;
+        if (!double.IsFinite(pitch) || pitch is < -1 or > 1) return null;
+        if (!double.IsFinite(intonation) || intonation is < 0 or > MaxScale) return null;
+        if (!double.IsFinite(pauseScale) || pauseScale is < 0 or > MaxScale) return null;
+        if (pause is double pl && (!double.IsFinite(pl) || pl is < 0 or > MaxSilenceSeconds)) return null;
+        bool upspeak = !r.Query["enable_interrogative_upspeak"].ToString().Equals("false", StringComparison.OrdinalIgnoreCase);
+        return new VoicevoxProsodySettings
+        {
+            PitchScale = pitch,
+            IntonationScale = intonation,
+            InterrogativeUpspeak = upspeak,
+            PauseLength = pause,
+            PauseLengthScale = pauseScale,
+            SpeedScale = speed,
+        };
     }
 
     /// <summary>The settings page's address as the editor's browser reaches it (a wildcard host is this PC).</summary>
