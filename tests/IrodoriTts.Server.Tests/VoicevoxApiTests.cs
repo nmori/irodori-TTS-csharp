@@ -676,6 +676,114 @@ public class VoicevoxApiTests
         Assert.Single(s.Engine.Requests);
     }
 
+    private const string LibraryUuid = "1b4a5d3c-7e1f-4c2b-9a0d-3f6e8c2b1a90";
+
+    /// <summary>A .vvlib for this engine: its manifest and the files given (name → bytes).</summary>
+    private static byte[] Vvlib(IReadOnlyDictionary<string, byte[]> files, string version = "1.0.0", string? engineUuid = null, string uuid = LibraryUuid)
+    {
+        using var m = new MemoryStream();
+        using (var zip = new System.IO.Compression.ZipArchive(m, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+        {
+            var manifest = new JsonObject
+            {
+                ["manifest_version"] = "0.15.0",
+                ["name"] = "テストの声",
+                ["version"] = version,
+                ["uuid"] = uuid,
+                ["brand_name"] = "Irodori-TTS",
+                ["engine_name"] = "Irodori-TTS",
+                ["engine_uuid"] = engineUuid ?? (string)VoicevoxManifest.Packaged()["uuid"]!,
+            };
+            using (var w = new StreamWriter(zip.CreateEntry("vvlib_manifest.json").Open())) w.Write(manifest.ToJsonString());
+            foreach (var (name, bytes) in files)
+            {
+                using var e = zip.CreateEntry(name).Open();
+                e.Write(bytes);
+            }
+        }
+        return m.ToArray();
+    }
+
+    private static byte[] WavBytes()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"vvlib-{Guid.NewGuid():N}.wav");
+        TestServer.WriteWav(path);
+        var bytes = File.ReadAllBytes(path);
+        File.Delete(path);
+        return bytes;
+    }
+
+    private static Task<HttpResponseMessage> Install(TestServer s, byte[] vvlib, string uuid = LibraryUuid) =>
+        s.Client.PostAsync($"/install_library/{uuid}", new ByteArrayContent(vvlib));
+
+    [Fact]
+    public async Task Library_InstallsAndRemovesItsVoices()
+    {
+        await using var s = await Start();
+        var manifest = JsonNode.Parse(await s.Client.GetStringAsync("/engine_manifest"))!;
+        Assert.True((bool)manifest["supported_features"]!["manage_library"]!);
+        Assert.Equal("0.15.0", (string?)manifest["supported_vvlib_manifest_version"]);
+        Assert.Empty(JsonNode.Parse(await s.Client.GetStringAsync("/downloadable_libraries"))!.AsArray());
+
+        var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+        var r = await Install(s, Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = WavBytes(), ["carol.png"] = png, ["dave.wav"] = WavBytes() }));
+        Assert.Equal(HttpStatusCode.NoContent, r.StatusCode);
+        Assert.Equal(new[] { "alice", "bob", "carol", "dave" }, (await Speakers(s)).Select(x => (string)x!["name"]!));
+        Assert.True(File.Exists(Path.Combine(s.VoicesDir, "carol.png")));
+
+        var installed = JsonNode.Parse(await s.Client.GetStringAsync("/installed_libraries"))!.AsObject();
+        var library = installed[LibraryUuid]!;
+        Assert.Equal("テストの声", (string?)library["name"]);
+        Assert.Equal("1.0.0", (string?)library["version"]);
+        Assert.True((bool)library["uninstallable"]!);
+        Assert.Equal(new[] { "carol", "dave" }, library["speakers"]!.AsArray().Select(x => (string)x!["speaker"]!["name"]!).Order());
+        Assert.StartsWith("http", (string?)library["speakers"]![0]!["speaker_info"]!["portrait"]);
+
+        // A newer version replaces the older's files: dave is gone.
+        r = await Install(s, Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = WavBytes() }, version: "1.1.0"));
+        Assert.Equal(HttpStatusCode.NoContent, r.StatusCode);
+        Assert.Equal(new[] { "alice", "bob", "carol" }, (await Speakers(s)).Select(x => (string)x!["name"]!));
+        Assert.False(File.Exists(Path.Combine(s.VoicesDir, "carol.png")));
+
+        r = await s.Client.PostAsync($"/uninstall_library/{LibraryUuid}", null);
+        Assert.Equal(HttpStatusCode.NoContent, r.StatusCode);
+        Assert.Equal(new[] { "alice", "bob" }, (await Speakers(s)).Select(x => (string)x!["name"]!));
+        Assert.Empty(JsonNode.Parse(await s.Client.GetStringAsync("/installed_libraries"))!.AsObject());
+        Assert.Equal(HttpStatusCode.NotFound, (await s.Client.PostAsync($"/uninstall_library/{LibraryUuid}", null)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Library_ThatIsNotOneForThisEngine_Is422AndChangesNothing()
+    {
+        await using var s = await Start();
+        var wav = WavBytes();
+        var before = Directory.GetFiles(s.VoicesDir).Order().ToList();
+        async Task Rejected(byte[] body, string uuid = LibraryUuid)
+        {
+            var r = await Install(s, body, uuid);
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, r.StatusCode);
+            Assert.NotEmpty((string?)JsonNode.Parse(await r.Content.ReadAsStringAsync())!["detail"] ?? "");
+        }
+        await Rejected("not a zip"u8.ToArray());
+        await Rejected(Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = wav }, engineUuid: "c7b58856-bd56-4aa1-afb7-b8415f824b06"));   // VOICEVOX ENGINE's
+        await Rejected(Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = wav }), uuid: "2c4a5d3c-7e1f-4c2b-9a0d-3f6e8c2b1a90");     // not its uuid
+        await Rejected(Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = wav }, version: "v1"));
+        await Rejected(Vvlib(new Dictionary<string, byte[]> { ["../carol.wav"] = wav }));
+        await Rejected(Vvlib(new Dictionary<string, byte[]> { ["sub/carol.wav"] = wav }));
+        await Rejected(Vvlib(new Dictionary<string, byte[]> { ["carol.exe"] = wav, ["dave.wav"] = wav }));
+        await Rejected(Vvlib(new Dictionary<string, byte[]> { ["carol.png"] = wav }));                      // no voice
+        await Rejected(Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = "RIFF"u8.ToArray() }));        // not a WAV
+        await Rejected(Vvlib(new Dictionary<string, byte[]> { ["alice.wav"] = wav }));                       // the folder's own voice
+        await Rejected(Vvlib(new Dictionary<string, byte[]> { ["alice.speaker.safetensors"] = wav }));       // ... in another form
+        Assert.Equal(before, Directory.GetFiles(s.VoicesDir).Order().ToList());
+        Assert.Empty(JsonNode.Parse(await s.Client.GetStringAsync("/installed_libraries"))!.AsObject());
+
+        // Nor may a second library take the first one's voice.
+        Assert.Equal(HttpStatusCode.NoContent, (await Install(s, Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = wav }))).StatusCode);
+        const string other = "3d4a5d3c-7e1f-4c2b-9a0d-3f6e8c2b1a90";
+        await Rejected(Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = wav }, uuid: other), other);
+    }
+
     [Fact]
     public async Task KatakanaEnglish_ReadsEnglishWords_UnlessTurnedOff()
     {

@@ -58,7 +58,7 @@ internal static class VoicevoxManifest
             ["terms_of_service"] = settingsUrl is null ? ResourceText("terms_of_service.md") : SettingsLink(settingsUrl) + ResourceText("terms_of_service.md"),
             ["update_infos"] = JsonNode.Parse(ResourceText("update_infos.json")),
             ["dependency_licenses"] = DependencyLicenses(licenseDir),
-            ["supported_vvlib_manifest_version"] = null,
+            ["supported_vvlib_manifest_version"] = VoicevoxLibraries.SupportedManifestVersion,
             ["supported_features"] = features,
         };
     }

@@ -150,7 +150,7 @@ internal static class VoicevoxApi
         app.MapGet("/engine_manifest", () => Results.Json(manifest.Value));
         app.MapGet("/supported_devices", () => Results.Json(vv.SupportedDevices()));
 
-        app.MapGet("/speakers", () => Results.Json(new JsonArray(Speakers().Select(s => (JsonNode)new JsonObject
+        JsonObject SpeakerJson(VoicevoxSpeaker s) => new()
         {
             ["name"] = s.Name,
             ["speaker_uuid"] = s.Uuid,
@@ -164,7 +164,9 @@ internal static class VoicevoxApi
             ["version"] = vv.EngineVersion,
             // Any two styles of the same model morph (see /morphable_targets).
             ["supported_features"] = new JsonObject { ["permitted_synthesis_morphing"] = "ALL" },
-        }).ToArray())));
+        };
+
+        app.MapGet("/speakers", () => Results.Json(new JsonArray(Speakers().Select(s => (JsonNode)SpeakerJson(s)).ToArray())));
 
         // resource_format=url (manifest: return_resource_url): the pictures and samples as /_resources/<sha256> URLs,
         // which the editor loads itself, instead of base64 in the answer.
@@ -176,12 +178,18 @@ internal static class VoicevoxApi
             if (speaker is null) return Detail(404, $"該当する話者が見つかりません: {uuid}");
             string format = r.Query["resource_format"].ToString();
             if (format is not ("" or "base64" or "url")) return Detail(422, "resource_format は base64 か url を指定してください。");
-            bool url = format == "url";
-            string baseUrl = $"{r.Scheme}://{r.Host}/_resources/";
-            string picture = url ? baseUrl + resources.AddPicture(o.VoicesDir, speaker.Voice) : Convert.ToBase64String(Picture(o.VoicesDir, speaker.Voice));
-            var samples = new JsonArray((url ? resources.AddSamples(speaker.Voice).Select(h => baseUrl + h) : VoiceSamples(speaker.Voice))
+            return Results.Json(SpeakerInfoJson(speaker, format == "url" ? ResourceBase(r) : null));
+        });
+
+        static string ResourceBase(HttpRequest r) => $"{r.Scheme}://{r.Host}/_resources/";
+
+        // The pictures and samples in base64, or with resourceBase as URLs under it.
+        JsonObject SpeakerInfoJson(VoicevoxSpeaker speaker, string? resourceBase)
+        {
+            string picture = resourceBase is not null ? resourceBase + resources.AddPicture(o.VoicesDir, speaker.Voice) : Convert.ToBase64String(Picture(o.VoicesDir, speaker.Voice));
+            var samples = new JsonArray((resourceBase is not null ? resources.AddSamples(speaker.Voice).Select(h => resourceBase + h) : VoiceSamples(speaker.Voice))
                 .Select(x => (JsonNode)x).ToArray());
-            return Results.Json(new JsonObject
+            return new JsonObject
             {
                 ["policy"] = Policy(speaker.Voice),
                 ["portrait"] = picture,
@@ -192,8 +200,8 @@ internal static class VoicevoxApi
                     ["portrait"] = null,
                     ["voice_samples"] = samples.DeepClone(),
                 }).ToArray()),
-            });
-        });
+            };
+        }
 
         app.MapGet("/_resources/{hash}", (string hash, HttpContext ctx) =>
         {
@@ -338,6 +346,81 @@ internal static class VoicevoxApi
         // Features VOICEVOX ENGINE has and this engine does not (manifest: off): answers that keep clients going.
         app.MapGet("/presets", () => Results.Json(new JsonArray()));
         MapUserDict(app, vv.UserDict, o);
+
+        // Voice libraries (manifest: manage_library), as voice packs for the voices folder (see VoicevoxLibraries).
+        var packaged = VoicevoxManifest.Packaged();
+        var libraries = new VoicevoxLibraries(o.VoicesDir, (string)packaged["uuid"]!, (string)packaged["name"]!);
+        static IResult LibraryError(VoicevoxLibraryException e) => Detail(e.Status, e.Message);
+
+        // No download list: a library is sent to /install_library by whoever has it.
+        app.MapGet("/downloadable_libraries", () => Results.Json(new JsonArray()));
+
+        app.MapGet("/installed_libraries", (HttpRequest r) =>
+        {
+            var speakers = Speakers();
+            var answer = new JsonObject();
+            foreach (var library in libraries.List())
+            {
+                var ids = library.VoiceIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                answer[library.Uuid] = new JsonObject
+                {
+                    ["name"] = library.Name,
+                    ["uuid"] = library.Uuid,
+                    ["version"] = library.Version,
+                    ["download_url"] = "",
+                    ["bytes"] = library.Bytes,
+                    ["speakers"] = new JsonArray(speakers.Where(s => ids.Contains(s.Voice.Id)).Select(s => (JsonNode)new JsonObject
+                    {
+                        ["speaker"] = SpeakerJson(s),
+                        ["speaker_info"] = SpeakerInfoJson(s, ResourceBase(r)),
+                    }).ToArray()),
+                    ["uninstallable"] = true,
+                };
+            }
+            return Results.Json(answer);
+        });
+
+        app.MapPost("/install_library/{uuid}", async (string uuid, HttpContext ctx) =>
+        {
+            if (ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
+                limit.MaxRequestBodySize = VoicevoxLibraries.MaxBytes;
+            // The ZIP is read from a file: it needs seeking, and may be large.
+            string temp = Path.Combine(Path.GetTempPath(), $"irodori-vvlib-{Guid.NewGuid():N}.zip");
+            try
+            {
+                await using var file = new FileStream(temp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 81920, FileOptions.DeleteOnClose);
+                await ctx.Request.Body.CopyToAsync(file, ctx.RequestAborted);
+                file.Position = 0;
+                var library = await Task.Run(() => libraries.Install(uuid, file));
+                o.Log($"[voicevox] installed the voice library '{library.Name}' {library.Version} ({string.Join(", ", library.VoiceIds)})");
+                return Results.NoContent();
+            }
+            catch (VoicevoxLibraryException e)
+            {
+                return LibraryError(e);
+            }
+            catch (Microsoft.AspNetCore.Http.BadHttpRequestException e)
+            {
+                return Detail(e.StatusCode, $"音声ライブラリ {uuid} を受け取れませんでした: {e.Message}");
+            }
+            catch (IOException e)
+            {
+                return Detail(500, $"音声ライブラリ {uuid} をインストールできませんでした: {e.Message}");
+            }
+        });
+
+        app.MapPost("/uninstall_library/{uuid}", (string uuid) =>
+        {
+            try
+            {
+                libraries.Uninstall(uuid);
+                return Results.NoContent();
+            }
+            catch (VoicevoxLibraryException e)
+            {
+                return LibraryError(e);
+            }
+        });
 
         // Morphing (manifest: synthesis_morphing): two styles morph when the same model speaks them; the speakers'
         // conditions are blended inside the model (see SpeakerMorph), so styles of different models cannot.
