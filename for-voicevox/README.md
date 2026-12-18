@@ -88,6 +88,68 @@ VOICEVOX のメニューには、エンジンが自分の項目を足す仕組�
 - エンジンのフォルダの「キャラクター作成.cmd」で、ランダムな声を試聴し、気に入った声に名前を付けて保存できます
   （VOICEVOX が動いていれば、そのエンジンの `http://127.0.0.1:50121/` を開きます）
 - 参照音声なしの声（`none`）は、話すたびに声が変わるので話者一覧には出しません
+- 声のセットを「音声ライブラリ」（`.vvlib`）として入れる・外すこともできます（下記。VOICEVOX のエディタには画面がないので、API から）
+
+## エディタで使える機能
+
+VOICEVOX の「設定 → オプション → エンジン」の対応機能の一覧で、14 項目のうち 11 項目が「対応」です。
+
+| 機能 | このエンジン |
+| --- | --- |
+| 全体の音高・抑揚（`pitchScale` / `intonationScale`） | 合成した音声の基本周波数（F0）を推定し（YIN）、VOICEVOX と同じ式で動かして（音高は ×2^pitchScale、抑揚は有声区間の平均のまわりで伸縮）、TD-PSOLA で作り直します |
+| 句読点の無音の長さ（`pauseLength` / `pauseLengthScale`） | 音声の無音区間を句読点と順に対応づけ、その長さを VOICEVOX と同じ式（`(pauseLength ?? 元の長さ) × pauseLengthScale ÷ 話速`）で伸縮します。句読点のない息継ぎの間は変えません |
+| 疑問文の語尾上げ（`enable_interrogative_upspeak`） | 「？」で終わる句の終わり 0.15 秒（÷ 話速）の音高を、VOICEVOX と同じく ln F0 で +0.3 まで上げます（Irodori-TTS がもう上げているときも足します）。エディタでは「設定 → オプション → 実験的機能」 |
+| ストリーミング合成 | スタイルを `streaming_talk` にしているので、エディタは再生も書き出しも `/streaming_synthesis` で受けます。音声の頭から、デコードしたところまで順に送ります（全体にかかる調整・長い文・48 kHz 以外のときは、作り終えてから送ります） |
+| モーフィング | 同じモデルのスタイル同士で、2 人の話者の条件をモデルの中で混ぜて合成します（v4 / v5 / ONNX）。エディタでは「設定 → オプション → 実験的機能」 |
+| ユーザー辞書 | 単語の表記を読み（カタカナ）に置き換えてから合成します。アクセント型と品詞は保存しますが、読み上げには使いません |
+| 英単語のカタカナ読み | 文中の英単語をカタカナにしてから合成します（`enable_katakana_english`、既定はオン）。大文字だけの語（`AI`、`NHK`）は 1 文字ずつ（エーアイ）、ほかは VOICEVOX の [kanalizer](https://github.com/VOICEVOX/kanalizer) のモデルで（`voice` → ボイス）。Irodori-TTS は英単語をそのままでは読み違えやすく、変換すると音声認識の文字誤り率が v4 で 0.38 → 0.22、v5 で 0.16 → 0.07 に下がりました |
+| キャラクター情報のリソースを URL で返す | 立ち絵・サンプル音声を `/_resources/<sha256>` の URL で返します |
+| 音声ライブラリの管理 | 声のセットを入れる・外す（下記） |
+| 話速・音量・前後の無音・サンプリングレート・ステレオ | 従来どおり |
+
+対応していないのは、モーラごとの音高・音素の長さ・歌唱の 3 つです。Irodori-TTS は文章から直接音声を作り、モーラや音素の並びを持たないためです。
+
+- ユーザー辞書は `%LOCALAPPDATA%\IrodoriTts\voicevox-user-dict.json`（`IRODORI_TTS_CACHE` があればその下）に保存します。エディタは起動時に
+  自分の辞書をすべてのエンジンに写すので、エディタの「辞書 → 読み方＆アクセント辞書」で登録した単語がそのまま効きます
+- kanalizer のモデル（約 4.4 MB、MIT License）は初回の起動時に Hugging Face（`VOICEVOX/kanalizer-model` の決まった版）から取得します。
+  取得できないときは英単語をそのまま渡します
+- 音高・抑揚・無音・語尾上げの調整は合成した音声を後から加工するので、大きく動かすほど音が不自然になります
+
+## 音声ライブラリ（`.vvlib`）
+
+声のファイルをまとめた ZIP を、`POST /install_library/<UUID>` に送ると声フォルダに入り、`POST /uninstall_library/<UUID>` で外れます。
+入れた声は、エディタでは「エンジン → Irodori-TTS → 再起動」のあとに話者一覧に出ます。
+
+```text
+my-voices.vvlib（ZIP）
+  vvlib_manifest.json    下記
+  mio.wav                声（ファイル名が話者名。.speaker.safetensors も可）
+  mio.png                その声のアイコンと立ち絵（任意）
+```
+
+```json
+{
+  "manifest_version": "0.15.0",
+  "name": "ライブラリの名前",
+  "version": "1.0.0",
+  "uuid": "送り先の URL と同じ UUID",
+  "brand_name": "Irodori-TTS",
+  "engine_name": "Irodori-TTS",
+  "engine_uuid": "955137e4-328e-43b3-b97d-86a1692f25d6"
+}
+```
+
+```powershell
+curl.exe -X POST --data-binary "@my-voices.vvlib" http://127.0.0.1:50121/install_library/<UUID>
+curl.exe http://127.0.0.1:50121/installed_libraries
+curl.exe -X POST http://127.0.0.1:50121/uninstall_library/<UUID>
+```
+
+- ファイルは ZIP の一番上に置きます。入れられるのは `.wav`・`.speaker.safetensors`・`.png` だけで、合わせて 1 GB までです
+- 声フォルダにもとからある声やほかのライブラリの声と同じ名前のものは入れません（422）。もとからあるファイルは置き換えも削除もしません
+- 同じ UUID の新しい版を送ると、古い版のファイルと入れ替えます。何を入れたかは声フォルダの `.libraries\<UUID>.json` に記録します
+- VOICEVOX ENGINE はダウンロード一覧（`/downloadable_libraries`）にあるライブラリだけを入れますが、このエンジンには一覧がない（空）ので、
+  このエンジン向け（`engine_uuid` が一致）のものなら入れます
 
 ## 仕組み（API の対応）
 
@@ -101,22 +163,28 @@ VOICEVOX のエディタが呼ぶ API のうち、トーク（読み上げ）に
 | `POST /audio_query`・`/accent_phrases` | 文を句読点で区切り、1 文字を 1 モーラとして返します（下記） |
 | `POST /mora_data`・`/mora_length`・`/mora_pitch` | 受け取ったアクセント句をそのまま返します |
 | `POST /synthesis`・`/cancellable_synthesis`・`/multi_synthesis` | 合成（WAV / ZIP） |
+| `POST /streaming_synthesis` | ストリーミング合成（`start_offset` / `segment_length` も） |
+| `POST /morphable_targets`・`/synthesis_morphing` | モーフィングできる組み合わせ（同じモデルのスタイル同士）／モーフィング合成 |
+| `GET /user_dict`、`POST /user_dict_word`・`/import_user_dict`、`PUT` / `DELETE /user_dict_word/<UUID>` | ユーザー辞書 |
+| `GET /downloadable_libraries`・`/installed_libraries`、`POST /install_library/<UUID>`・`/uninstall_library/<UUID>` | 音声ライブラリ（ダウンロード一覧は空） |
+| `GET /_resources/<sha256>` | `/speaker_info?resource_format=url` の立ち絵・サンプル音声 |
 | `POST /connect_waves` | WAV をつなぐ |
 | `GET /setting`・`GET` / `POST /setting/values` | このエンジンの設定画面と、その値（上記。VOICEVOX ENGINE の `/setting` とは中身が違います） |
-| `GET /singers`・`/presets`・`/user_dict`、`POST /import_user_dict`・`/morphable_targets`・`/validate_kana` | 対応していない機能。空の答えを返します |
+| `GET /singers`・`/presets`、`POST /validate_kana` | 対応していない機能。空の答えを返します |
 
 - **文の受け渡し**: Irodori-TTS は漢字かな交じりの文から直接音声を作り、アクセントやモーラを持ちません。そこで `audio_query` の
   アクセント句は「句読点で区切った文の各文字」をモーラの文字として持たせ、`synthesis` で文字をつなぎ直して元の文に戻します。
   エディタでアクセント句をつないだり分けたり、読みをカナで打ち直したりしても、文字をつなげば文になります
 - **使える調整**: 話速（`speedScale`。尺の予測を 1/話速 倍）、音量（`volumeScale`）、前後の無音（`prePhonemeLength` / `postPhonemeLength`）、
-  サンプリングレート（`outputSamplingRate`。既定 48 kHz）、ステレオ（`outputStereo`）
-- **使えない調整**: モーラごとの音高・音素の長さ・全体の音高と抑揚・句読点の無音の長さ・疑問文の語尾上げ、モーフィング、歌唱、
-  ユーザー辞書、音声ライブラリの管理。マニフェストの `supported_features` で「なし」にしているので、エディタはこれらを出しません
+  サンプリングレート（`outputSamplingRate`。既定 48 kHz）、ステレオ（`outputStereo`）、全体の音高（`pitchScale`、-1〜1）と抑揚（`intonationScale`、0〜10）、
+  句読点の無音（`pauseLength`、null か 0〜30 秒。`pauseLengthScale`、0〜10）、疑問文の語尾上げ（上記）
+- **使えない調整**: モーラごとの音高・音素の長さ（アクセント句の `pitch` / `consonant_length` / `vowel_length` は読みません）、歌唱。
+  マニフェストの `supported_features` で「なし」にしているので、エディタはこれらを出しません
 - 長い文は、サーバーの `/v1/audio/speech` と同じ規則（句読点で 80 文字ごと）で分けて合成し、つなげて返します
 - CORS: エディタ（`app://.`）と、`http://localhost` / `127.0.0.1` のページからの呼び出しを許可します（VOICEVOX ENGINE の既定と同じ）。
   それ以外のサイトのページからブラウザ経由で来た呼び出し（`Origin` が付いたもの）は、CORS の事前確認がない単純なリクエストも含めて 403 で断ります。
   ブラウザ以外のプログラム（`Origin` を付けない）はそのまま使えます。受け付けるホスト名は IP アドレス・`localhost`・この PC の名前だけです（DNS rebinding 対策。`--allowed-hosts` で追加）
-- 入力の上限: 文は 4096 文字まで、前後の無音は 0〜30 秒、`multi_synthesis` は 1 回に 100 個まで。
+- 入力の上限: 文は 4096 文字まで、前後の無音は 0〜30 秒、`multi_synthesis` は 1 回に 100 個まで、無音の調整後の音声は 600 秒まで。
   `outputSamplingRate` は 8000 / 11025 / 16000 / 22050 / 24000 / 32000 / 44100 / 48000 / 88200 / 96000 / 176400 / 192000 Hz のどれか
   （半端なレートへの変換は巨大なフィルターが要るため）。外れると 422 を返します
 - `--api-key`（`IRODORI_API_KEY`）を設定すると、VOICEVOX 互換の API にも `Authorization: Bearer <キー>` が要ります
