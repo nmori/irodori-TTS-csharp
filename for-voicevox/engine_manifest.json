@@ -3,7 +3,7 @@
     "name": "Irodori-TTS",
     "brand_name": "Irodori-TTS",
     "uuid": "955137e4-328e-43b3-b97d-86a1692f25d6",
-    "version": "0.4.0",
+    "version": "0.4.1",
     "url": "https://github.com/nmori/irodori-TTS-csharp",
     "command": "irodori-tts-server.exe --voicevox",
     "port": 50121,
