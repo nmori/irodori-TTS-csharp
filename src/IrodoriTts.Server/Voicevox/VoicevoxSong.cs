@@ -52,7 +52,7 @@ internal static class VoicevoxSong
     /// <summary>The notes of a score (<c>{"notes": [...]}</c>). <see cref="ArgumentException"/> when it is not one.</summary>
     public static List<SongNote> ParseScore(JsonNode? score)
     {
-        if (score?["notes"] is not JsonArray notes) throw new ArgumentException("楽譜（notes）を送ってください。");
+        if (score is not JsonObject s || s["notes"] is not JsonArray notes) throw new ArgumentException("楽譜（notes）を送ってください。");
         var result = new List<SongNote>();
         long total = 0;
         foreach (var n in notes)
@@ -157,11 +157,12 @@ internal static class VoicevoxSong
         if (phonemes is not JsonArray array) throw new ArgumentException("phonemes を送ってください。");
         var list = new List<SongPhoneme>();
         long total = 0;
-        foreach (var p in array)
+        foreach (var node in array)
         {
-            string name = p?["phoneme"] is JsonValue nv && nv.TryGetValue<string>(out var s) ? s : "";
+            if (node is not JsonObject p) throw new ArgumentException("phonemes の要素は音素のオブジェクトにしてください。");
+            string name = p["phoneme"] is JsonValue nv && nv.TryGetValue<string>(out var s) ? s : "";
             if (!PhonemeNames.Contains(name)) throw new ArgumentException($"phoneme {name} is not valid");
-            if (p?["frame_length"] is not JsonValue fv || !fv.TryGetValue<int>(out int frames) || frames < 0) throw new ArgumentException("frame_length は 0 以上の整数にしてください。");
+            if (p["frame_length"] is not JsonValue fv || !fv.TryGetValue<int>(out int frames) || frames < 0) throw new ArgumentException("frame_length は 0 以上の整数にしてください。");
             total += frames;
             if (total > MaxFrames) throw new ArgumentException($"音声が長すぎます（{MaxFrames} フレームまで）。");
             list.Add(new SongPhoneme(name, frames, -1));

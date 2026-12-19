@@ -173,6 +173,12 @@ internal static class VoicevoxApi
         var moraMode = vv.Settings.Running.MoraEditingOn ? keeper : null;
         var songMode = vv.Settings.Running.SongOn ? keeper : null;
         var teachers = songMode is null ? null : vv.Teachers;
+        // Not this engine itself (its teachers are its own singers).
+        if (teachers is not null && new Uri(teachers.Url).Port == o.Port)
+        {
+            o.Log($"[voicevox] VOICEVOX singing teachers are off: {teachers.Url} is this engine itself");
+            teachers = null;
+        }
         var manifest = new Lazy<JsonObject>(() => VoicevoxManifest.Build(vv.LicenseDir, settingsUrl, moraMode is not null, songMode is not null));
 
         MapSettings(app, o, vv, models);
@@ -250,7 +256,8 @@ internal static class VoicevoxApi
         {
             if (songMode is null) return Results.Json(new JsonArray());
             var list = Speakers().Select(s => (JsonNode)SpeakerJson(s, singer: true)).ToList();
-            if (teachers is not null)
+            // Asked by an engine that looks for teachers (one whose URL leads here): no teachers, so it does not loop.
+            if (teachers is not null && !ctx.Request.Headers.ContainsKey(VoicevoxTeachers.LookupHeader))
                 foreach (var group in (await teachers.RefreshAsync(ctx.RequestAborted)).GroupBy(t => t.SpeakerUuid))
                     list.Add(new JsonObject
                     {
@@ -988,9 +995,9 @@ internal static class VoicevoxApi
                 if (songMode is null || StyleIdOf(ctx.Request) is not int id || FindSinger(id) is null) return Detail(404, "該当するスタイルが見つかりません。");
                 try
                 {
-                    var body = await Body(ctx.Request);
+                    var body = await Body(ctx.Request) as JsonObject;
                     var notes = VoicevoxSong.ParseScore(body?["score"]);
-                    var phonemes = VoicevoxSong.PhonemesOf(body?["frame_audio_query"]?["phonemes"], notes);
+                    var phonemes = VoicevoxSong.PhonemesOf((body?["frame_audio_query"] as JsonObject)?["phonemes"], notes);
                     var values = pitch ? VoicevoxSong.F0(notes, phonemes) : VoicevoxSong.Volume(phonemes);
                     return Results.Json(new JsonArray(values.Select(v => (JsonNode)v).ToArray()));
                 }
@@ -1036,7 +1043,7 @@ internal static class VoicevoxApi
                 int rate = SampleRate;
                 if (text.Length == 0)
                 {
-                    mono = new float[(int)Math.Round(phonemes.Sum(p => p.Frames) * rate / VoicevoxSong.FrameRate)];
+                    mono = new float[(int)Math.Round((double)phonemes.Sum(p => p.Frames) * rate / VoicevoxSong.FrameRate)];
                 }
                 else
                 {
@@ -1049,7 +1056,7 @@ internal static class VoicevoxApi
                 for (int i = 0; i < mono.Length; i++) mono[i] = (float)(mono[i] * scale);
                 if (outRate != rate)
                 {
-                    int length = (int)Math.Round(phonemes.Sum(p => p.Frames) * outRate / VoicevoxSong.FrameRate);
+                    int length = (int)Math.Round((double)phonemes.Sum(p => p.Frames) * outRate / VoicevoxSong.FrameRate);
                     mono = AudioDsp.Resample(mono, rate, outRate);
                     if (mono.Length != length) Array.Resize(ref mono, length);
                 }

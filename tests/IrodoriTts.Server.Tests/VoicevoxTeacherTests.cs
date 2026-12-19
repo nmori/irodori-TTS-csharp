@@ -13,13 +13,19 @@ public class VoicevoxTeacherTests
     private sealed class FakeVoicevox : HttpMessageHandler
     {
         public bool Down { get; set; }
+        public bool InfoDown { get; set; }
         public List<(string Path, string? Body)> Requests { get; } = [];
+        public List<bool> Headers { get; } = [];
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             string? body = request.Content is null ? null : await request.Content.ReadAsStringAsync(ct);
-            lock (Requests) Requests.Add((request.RequestUri!.PathAndQuery, body));
-            if (Down) throw new HttpRequestException("connection refused");
+            lock (Requests)
+            {
+                Requests.Add((request.RequestUri!.PathAndQuery, body));
+                Headers.Add(request.Headers.Contains(VoicevoxTeachers.LookupHeader));
+            }
+            if (Down || (InfoDown && request.RequestUri.AbsolutePath == "/singer_info")) throw new HttpRequestException("connection refused");
             string path = request.RequestUri.AbsolutePath;
             JsonNode answer = path switch
             {
@@ -196,6 +202,80 @@ public class VoicevoxTeacherTests
         await using var off = await Start(voicevox, teacherOn: false);
         Assert.DoesNotContain(await Singers(off), x => ((string)x!["name"]!).EndsWith("（VOICEVOX）"));
         Assert.Empty(voicevox.Requests);
+    }
+
+    [Fact]
+    public async Task TheTermsLastSeen_StayWhenTheyCannotBeFetched()
+    {
+        var voicevox = new FakeVoicevox();
+        var teachers = new VoicevoxTeachers("http://127.0.0.1:50021", null, voicevox);
+        Assert.Equal("波音リツの規約", Assert.Single(await teachers.RefreshAsync()).RemotePolicy);
+        voicevox.InfoDown = true;
+        Assert.Equal("波音リツの規約", Assert.Single(await teachers.RefreshAsync()).RemotePolicy);
+    }
+
+    [Fact]
+    public async Task LookupsAtOnce_LeaveTheFileAsTheListInMemory()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "irodori-teacher-" + Guid.NewGuid().ToString("N"));
+        string file = Path.Combine(dir, "voicevox-teachers.json");
+        try
+        {
+            var teachers = new VoicevoxTeachers("http://127.0.0.1:50021", file, new FakeVoicevox());
+            await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => Task.Run(() => teachers.RefreshAsync())));
+            Assert.Equal(teachers.Known.Select(t => t.Id), new VoicevoxTeachers("http://127.0.0.1:50021", file, new FakeVoicevox { Down = true }).Known.Select(t => t.Id));
+            Assert.False(File.Exists(file + ".tmp"));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task AnEngineLookingForTeachers_IsToldNone()
+    {
+        // When the URL leads back to an engine of this kind, its answer lists no teachers, so the lookup does not loop.
+        var voicevox = new FakeVoicevox();
+        await using var s = await Start(voicevox);
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/singers");
+        request.Headers.Add(VoicevoxTeachers.LookupHeader, "1");
+        var singers = JsonNode.Parse(await (await s.Client.SendAsync(request)).Content.ReadAsStringAsync())!.AsArray();
+        Assert.Contains(singers, x => (string)x!["name"]! == "alice");
+        Assert.DoesNotContain(singers, x => ((string)x!["name"]!).EndsWith("（VOICEVOX）"));
+        Assert.Empty(voicevox.Requests);
+
+        // And it sends the header itself.
+        await Singers(s);
+        Assert.NotEmpty(voicevox.Requests);
+        Assert.All(voicevox.Headers, h => Assert.True(h));
+    }
+
+    [Fact]
+    public async Task ARedirect_IsNotFollowed()
+    {
+        // A server on this PC that sends the score elsewhere (307): the teacher does not follow it.
+        using var elsewhere = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        using var redirecting = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        elsewhere.Start();
+        redirecting.Start();
+        int target = ((IPEndPoint)elsewhere.LocalEndpoint).Port;
+        var accepted = elsewhere.AcceptTcpClientAsync();
+        var serve = Task.Run(async () =>
+        {
+            using var client = await redirecting.AcceptTcpClientAsync();
+            using var stream = client.GetStream();
+            var buffer = new byte[65536];
+            await stream.ReadAsync(buffer);
+            var answer = Encoding.ASCII.GetBytes($"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{target}/sing_frame_audio_query?speaker=6000\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            await stream.WriteAsync(answer);
+        });
+        var teachers = new VoicevoxTeachers($"http://127.0.0.1:{((IPEndPoint)redirecting.LocalEndpoint).Port}", null);
+        var teacher = new VoicevoxTeacher(1, 6000, "ノーマル", "u", "r", "波音リツ", null);
+        var (status, _) = await teachers.PostAsync("/sing_frame_audio_query", teacher, Score(), CancellationToken.None);
+        await serve;
+        Assert.Equal(307, status);
+        Assert.False(accepted.Wait(TimeSpan.FromMilliseconds(300)));
     }
 
     [Theory]

@@ -34,6 +34,12 @@ public sealed class VoicevoxTeachers
     /// <summary>How long a teacher's query may take.</summary>
     public static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(60);
 
+    /// <summary>
+    /// Sent with every request to VOICEVOX ENGINE. An engine that receives it (this one, when the URL leads back to
+    /// it) lists no teachers, so a URL that loops does not ask itself again and again.
+    /// </summary>
+    public const string LookupHeader = "X-Irodori-Teacher-Lookup";
+
     private readonly HttpClient _http;
     private readonly string? _file;
     private readonly object _gate = new();
@@ -46,8 +52,10 @@ public sealed class VoicevoxTeachers
     {
         Url = url.TrimEnd('/');
         _file = file;
-        _http = handler is null ? new HttpClient() : new HttpClient(handler);
+        // No redirects: the scores go to the URL of this PC only, not wherever it points them to.
+        _http = new HttpClient(handler ?? new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false });
         _http.Timeout = Timeout.InfiniteTimeSpan;
+        _http.DefaultRequestHeaders.Add(LookupHeader, "1");
         _known = Load(file);
     }
 
@@ -81,7 +89,9 @@ public sealed class VoicevoxTeachers
                     .Where(st => st["type"]?.GetValue<string>() is "sing" or "singing_teacher" && st["id"] is JsonValue v && v.TryGetValue<int>(out _))
                     .ToList();
                 if (teaching.Count == 0) continue;
-                string? policy = await PolicyAsync(uuid, cts.Token);
+                // When the terms cannot be fetched now, the ones last seen.
+                string? policy = await PolicyAsync(uuid, cts.Token)
+                    ?? Known.FirstOrDefault(t => t.RemoteSpeakerUuid == uuid && t.RemotePolicy is not null)?.RemotePolicy;
                 foreach (var st in teaching)
                 {
                     int remote = st["id"]!.GetValue<int>();
@@ -90,8 +100,12 @@ public sealed class VoicevoxTeachers
                         VoicevoxCatalog.NameUuid("teacher/" + uuid), uuid, name, policy));
                 }
             }
-            lock (_gate) _known = list;
-            Save(list);
+            // Kept and written together, so two lookups at once leave the file as the list in memory.
+            lock (_gate)
+            {
+                _known = list;
+                Save(list);
+            }
             return list;
         }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException or FormatException)

@@ -191,6 +191,37 @@ public class VoicevoxSongTests
         Assert.Equal(HttpStatusCode.UnprocessableEntity, r.StatusCode);
     }
 
+    [Theory]
+    [InlineData("/sing_frame_audio_query", "[1, 2]")]
+    [InlineData("/sing_frame_audio_query", "\"notes\"")]
+    [InlineData("/sing_frame_f0", "[]")]
+    [InlineData("/sing_frame_f0", "{\"score\": {\"notes\": [{\"key\": null, \"frame_length\": 10, \"lyric\": \"\"}]}, \"frame_audio_query\": [1]}")]
+    [InlineData("/sing_frame_volume", "{\"score\": {\"notes\": [{\"key\": null, \"frame_length\": 10, \"lyric\": \"\"}]}, \"frame_audio_query\": {\"phonemes\": [1]}}")]
+    [InlineData("/frame_synthesis", "{\"phonemes\": [\"pau\"], \"f0\": [0], \"volume\": [0]}")]
+    [InlineData("/frame_synthesis", "[]")]
+    public async Task BodiesOfTheWrongShape_AreRefused(string path, string body)
+    {
+        await using var s = await Start(Rara());
+        int style = await Singer(s);
+        var r = await s.PostJsonAsync($"{path}?speaker={style}", body);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, r.StatusCode);
+    }
+
+    [Fact]
+    public async Task ALongSongAtAHighRate_IsAsLongAsItsFrames()
+    {
+        // 12,000 frames at 192 kHz: more samples than frames × rate fits in an int (the length is counted in double).
+        await using var s = await Start(Rara());
+        int style = await Singer(s);
+        var score = new JsonObject { ["notes"] = new JsonArray(Note("r0", null, 10, ""), Note("a", 69, 47, "ら"), Note("r1", null, 12000, "")) };
+        var query = await Query(s, style, score);
+        query["outputSamplingRate"] = 192000;
+        var r = await s.PostJsonAsync($"/frame_synthesis?speaker={style}", query.ToJsonString());
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        var wav = WavFile.Read(new MemoryStream(await r.Content.ReadAsByteArrayAsync()));
+        Assert.Equal((int)Math.Round(12057.0 * 192000 / VoicevoxSong.FrameRate), wav.Samples[0].Length);
+    }
+
     [Fact]
     public void Phonemes_AreLaidOutAsVoicevoxDoes()
     {
