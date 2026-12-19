@@ -906,6 +906,139 @@ public class VoicevoxApiTests
         await Rejected(Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = wav }, uuid: other), other);
     }
 
+    /// <summary>Overwrite a field of the entry <paramref name="name"/>'s local and central headers in a ZIP.</summary>
+    private static byte[] PatchEntry(byte[] zip, string name, int localOffset, int centralOffset, uint value, int size)
+    {
+        zip = (byte[])zip.Clone();
+        var nameBytes = Encoding.UTF8.GetBytes(name);
+        void Write(int at)
+        {
+            if (size == 2) System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(zip.AsSpan(at), (ushort)value);
+            else System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(zip.AsSpan(at), value);
+        }
+        int patched = 0;
+        for (int i = 0; i + 46 <= zip.Length; i++)
+        {
+            if (zip[i] != 0x50 || zip[i + 1] != 0x4B) continue;
+            if (zip[i + 2] == 3 && zip[i + 3] == 4 && zip.AsSpan(i + 30).StartsWith(nameBytes) && BitConverter.ToUInt16(zip, i + 26) == nameBytes.Length)
+            {
+                Write(i + localOffset);
+                patched++;
+            }
+            else if (zip[i + 2] == 1 && zip[i + 3] == 2 && zip.AsSpan(i + 46).StartsWith(nameBytes) && BitConverter.ToUInt16(zip, i + 28) == nameBytes.Length)
+            {
+                Write(i + centralOffset);
+                patched++;
+            }
+        }
+        Assert.Equal(2, patched);
+        return zip;
+    }
+
+    [Fact]
+    public async Task Library_WithAnEnormousManifest_Is422BeforeItIsRead()
+    {
+        await using var s = await Start();
+        var wav = WavBytes();
+        // A manifest of 2 MiB (whitespace, so it would parse): too large as declared, and when its declared size lies.
+        var body = Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = wav });
+        using (var m = new MemoryStream())
+        {
+            m.Write(body);
+            using (var zip = new System.IO.Compression.ZipArchive(m, System.IO.Compression.ZipArchiveMode.Update, leaveOpen: true))
+            {
+                var entry = zip.GetEntry("vvlib_manifest.json")!;
+                string json;
+                using (var r = new StreamReader(entry.Open())) json = r.ReadToEnd();
+                entry.Delete();
+                using var w = new StreamWriter(zip.CreateEntry("vvlib_manifest.json").Open());
+                w.Write(new string(' ', VoicevoxLibraries.MaxManifestBytes * 2));
+                w.Write(json);
+            }
+            body = m.ToArray();
+        }
+        foreach (var vvlib in new[] { body, PatchEntry(body, "vvlib_manifest.json", 22, 24, 100, 4) })
+        {
+            var r = await Install(s, vvlib);
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, r.StatusCode);
+        }
+        Assert.False(File.Exists(Path.Combine(s.VoicesDir, "carol.wav")));
+    }
+
+    [Fact]
+    public async Task Library_WithAnEntryThatCannotBeUnpacked_Is422AndChangesNothing()
+    {
+        await using var s = await Start();
+        var before = Directory.GetFiles(s.VoicesDir).Order().ToList();
+        // Its compression method made BZip2 (12), which System.IO.Compression does not unpack.
+        var body = PatchEntry(Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = WavBytes() }), "carol.wav", 8, 10, 12, 2);
+        var r = await Install(s, body);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, r.StatusCode);
+        Assert.Contains("carol.wav", (string?)JsonNode.Parse(await r.Content.ReadAsStringAsync())!["detail"]);
+        Assert.Equal(before, Directory.GetFiles(s.VoicesDir).Order().ToList());
+        Assert.False(Directory.Exists(Path.Combine(s.VoicesDir, ".libraries", LibraryUuid + ".tmp")));
+    }
+
+    [Fact]
+    public async Task Library_MayNotTakeAVoiceOfAnotherKindOrOfVoicesJson()
+    {
+        await using var s = await Start();
+        var wav = WavBytes();
+        File.WriteAllBytes(Path.Combine(s.VoicesDir, "erin.pt"), [0]);
+        File.WriteAllBytes(Path.Combine(s.VoicesDir, "frank.pth"), [0]);
+        File.WriteAllText(Path.Combine(s.VoicesDir, "voices.json"), """{"gina": "alice.wav", "hana": {"ref_wavs": ["bob.wav"]}}""");
+        var before = Directory.GetFiles(s.VoicesDir).Order().ToList();
+        foreach (var name in new[] { "erin.wav", "FRANK.speaker.safetensors", "gina.wav", "Hana.wav" })
+        {
+            var r = await Install(s, Vvlib(new Dictionary<string, byte[]> { [name] = wav }));
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, r.StatusCode);
+        }
+        Assert.Equal(before, Directory.GetFiles(s.VoicesDir).Order().ToList());
+
+        // A voice the library already brought stays its own, even once voices.json names it.
+        Assert.Equal(HttpStatusCode.NoContent, (await Install(s, Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = wav }))).StatusCode);
+        File.WriteAllText(Path.Combine(s.VoicesDir, "voices.json"), """{"carol": "carol.wav"}""");
+        Assert.Equal(HttpStatusCode.NoContent, (await Install(s, Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = wav }, version: "1.1.0"))).StatusCode);
+    }
+
+    [Fact]
+    public async Task Library_UpgradeThatFails_LeavesThePreviousVersion()
+    {
+        await using var s = await Start();
+        var wav = WavBytes();
+        var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+        Assert.Equal(HttpStatusCode.NoContent, (await Install(s, Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = wav, ["carol.png"] = png, ["dave.wav"] = wav }))).StatusCode);
+        var before = Directory.GetFiles(s.VoicesDir).Order().ToList();
+
+        // The record cannot be written (a folder stands where it is written first): its files are put back.
+        string blocker = Path.Combine(s.VoicesDir, ".libraries", LibraryUuid + ".json.tmp");
+        Directory.CreateDirectory(blocker);
+        var r = await Install(s, Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = wav, ["erin.wav"] = wav }, version: "1.1.0"));
+        Assert.Equal(HttpStatusCode.InternalServerError, r.StatusCode);
+        Assert.Equal(before, Directory.GetFiles(s.VoicesDir).Order().ToList());
+        Assert.Equal(png, File.ReadAllBytes(Path.Combine(s.VoicesDir, "carol.png")));
+        var installed = JsonNode.Parse(await s.Client.GetStringAsync("/installed_libraries"))!.AsObject();
+        Assert.Equal("1.0.0", (string?)installed[LibraryUuid]!["version"]);
+        Assert.False(Directory.Exists(Path.Combine(s.VoicesDir, ".libraries", LibraryUuid + ".tmp")));
+
+        Directory.Delete(blocker);
+        Assert.Equal(HttpStatusCode.NoContent, (await Install(s, Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = wav, ["erin.wav"] = wav }, version: "1.1.0"))).StatusCode);
+        Assert.Equal(new[] { "alice", "bob", "carol", "erin" }, (await Speakers(s)).Select(x => (string)x!["name"]!));
+    }
+
+    [Fact]
+    public async Task Library_UpgradeThatRenamesAFileByCase_KeepsOnlyTheNewName()
+    {
+        await using var s = await Start();
+        var wav = WavBytes();
+        Assert.Equal(HttpStatusCode.NoContent, (await Install(s, Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = wav }))).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await Install(s, Vvlib(new Dictionary<string, byte[]> { ["CAROL.wav"] = wav }, version: "1.1.0"))).StatusCode);
+        Assert.Equal(new[] { "CAROL.wav" }, Directory.GetFiles(s.VoicesDir, "*.wav").Select(Path.GetFileName).Where(f => f!.Equals("carol.wav", StringComparison.OrdinalIgnoreCase)));
+
+        Assert.Equal(HttpStatusCode.NoContent, (await s.Client.PostAsync($"/uninstall_library/{LibraryUuid}", null)).StatusCode);
+        Assert.Equal(new[] { "alice.wav", "bob.wav" }, Directory.GetFiles(s.VoicesDir, "*.wav").Select(Path.GetFileName).Order());
+    }
+
     [Fact]
     public async Task KatakanaEnglish_ReadsEnglishWords_UnlessTurnedOff()
     {

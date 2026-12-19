@@ -38,6 +38,9 @@ internal sealed partial class VoicevoxLibraries(string voicesDir, string engineU
     /// <summary>The most a library may hold, unpacked.</summary>
     public const long MaxBytes = 1L << 30;
 
+    /// <summary>The most its vvlib_manifest.json may hold, unpacked (it is a few short fields).</summary>
+    public const int MaxManifestBytes = 1 << 20;
+
     private const string SpeakerSuffix = ".speaker.safetensors";
     private readonly Lock _lock = new();
     private string RecordDir => Path.Combine(voicesDir, ".libraries");
@@ -62,7 +65,10 @@ internal sealed partial class VoicevoxLibraries(string voicesDir, string engineU
     /// <summary>
     /// Install the library <paramref name="uuid"/> from its ZIP (a newer version replaces the files of the older).
     /// </summary>
-    /// <exception cref="VoicevoxLibraryException">422 for a file that is not such a library, or not for this engine.</exception>
+    /// <exception cref="VoicevoxLibraryException">
+    /// 422 for a file that is not such a library, or not for this engine; 500 when its files could not be put in (the
+    /// voices folder is then left as it was).
+    /// </exception>
     public VoicevoxLibrary Install(string uuid, Stream zip)
     {
         if (!Guid.TryParse(uuid, out var id)) throw new VoicevoxLibraryException(422, $"音声ライブラリの ID が不正です: {uuid}");
@@ -97,49 +103,130 @@ internal sealed partial class VoicevoxLibraries(string voicesDir, string engineU
             lock (_lock)
             {
                 var records = Records();
-                var own = records.TryGetValue(uuid, out var previous) ? previous.Files.ToHashSet(StringComparer.OrdinalIgnoreCase) : [];
+                records.TryGetValue(uuid, out var previous);
+                var own = previous?.Files.ToHashSet(StringComparer.OrdinalIgnoreCase) ?? [];
+                var ownVoices = previous?.VoiceIds.ToHashSet(StringComparer.OrdinalIgnoreCase) ?? [];
                 var others = records.Values.Where(l => l.Uuid != uuid).SelectMany(l => l.Files).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 var existing = Directory.EnumerateFiles(voicesDir).Select(Path.GetFileName).OfType<string>().ToList();
+                var configured = ConfiguredVoiceIds();
                 foreach (var e in entries)
                 {
-                    // A voice is its file's stem, whatever its kind: alice.wav and alice.speaker.safetensors are one voice.
+                    // A voice is its file's stem, whatever its kind (as VoiceStore lists them): alice.wav, alice.pt and
+                    // alice.speaker.safetensors are one voice.
                     bool taken = IsVoiceFile(e.Name)
-                        ? existing.Any(f => IsVoiceFile(f) && VoiceIdOf(f).Equals(VoiceIdOf(e.Name), StringComparison.OrdinalIgnoreCase) && !own.Contains(f))
+                        ? existing.Any(f => VoiceStore.IsSupportedFile(f) && VoiceIdOf(f).Equals(VoiceIdOf(e.Name), StringComparison.OrdinalIgnoreCase) && !own.Contains(f))
                         : existing.Contains(e.Name, StringComparer.OrdinalIgnoreCase) && !own.Contains(e.Name);
                     if (taken || others.Contains(e.Name))
                         throw new VoicevoxLibraryException(422, $"声フォルダーに同じ名前のファイルがすでにあります: {e.Name}");
+                    // voices.json overrides the folder's files: a voice it defines would hide the library's.
+                    if (IsVoiceFile(e.Name) && configured.Contains(VoiceIdOf(e.Name)) && !ownVoices.Contains(VoiceIdOf(e.Name)))
+                        throw new VoicevoxLibraryException(422, $"voices.json に同じ名前の声がすでにあります: {VoiceIdOf(e.Name)}");
                 }
 
                 // Unpacked beside the voices first (and the WAVs checked), then moved in.
                 string staging = Path.Combine(RecordDir, uuid + ".tmp");
+                // The previous version's files, kept until the new one is in (entries never start with '.').
+                string setAside = Path.Combine(staging, ".previous");
                 if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true);
-                Directory.CreateDirectory(staging);
+                Directory.CreateDirectory(setAside);
+                bool committed = false;
                 try
                 {
                     long bytes = 0;
                     foreach (var e in entries)
                     {
                         string path = Path.Combine(staging, e.Name);
-                        using (var input = e.Open())
-                        using (var output = File.Create(path))
+                        try
                         {
-                            bytes += CopyAtMost(input, output, MaxBytes - bytes, uuid);
+                            using var input = e.Open();
+                            using var output = File.Create(path);
+                            bytes += CopyAtMost(input, output, MaxBytes - bytes, $"音声ライブラリ {uuid} が大きすぎます。");
+                        }
+                        catch (InvalidDataException)
+                        {
+                            throw new VoicevoxLibraryException(422, $"音声ライブラリ {uuid} のファイルを展開できません: {e.Name}");
                         }
                         if (e.Name.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)) CheckWav(path, uuid, e.Name);
                     }
-                    foreach (var old in own.Where(f => !entries.Any(e => e.Name.Equals(f, StringComparison.OrdinalIgnoreCase))))
-                        File.Delete(Path.Combine(voicesDir, old));
-                    foreach (var e in entries) File.Move(Path.Combine(staging, e.Name), Path.Combine(voicesDir, e.Name), overwrite: true);
                     var library = new VoicevoxLibrary(uuid, manifest.Name, manifest.Version, bytes, entries.Select(e => e.Name).ToList());
-                    WriteRecord(library);
+                    Commit(library, previous?.Files ?? [], staging, setAside);
+                    committed = true;
                     return library;
                 }
                 finally
                 {
-                    if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true);
+                    // Kept after a failure that could not put a previous file back. Once committed, the request has
+                    // succeeded whether or not this goes.
+                    try
+                    {
+                        if (committed || !Directory.EnumerateFileSystemEntries(setAside).Any()) Directory.Delete(staging, recursive: true);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                    }
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Put the library in: the previous version's files (by their exact names) are moved aside, the new ones moved
+    /// in, and the record written. If any step fails, what was done is undone, the previous record left as it was.
+    /// </summary>
+    private void Commit(VoicevoxLibrary library, IReadOnlyList<string> previousFiles, string staging, string setAside)
+    {
+        var movedAside = new List<string>();
+        var placed = new List<string>();
+        try
+        {
+            foreach (var old in previousFiles)
+            {
+                string path = Path.Combine(voicesDir, old);
+                if (!File.Exists(path)) continue;
+                File.Move(path, Path.Combine(setAside, old));
+                movedAside.Add(old);
+            }
+            // Never over a file: one that appeared since the check is not the library's.
+            foreach (var name in library.Files)
+            {
+                File.Move(Path.Combine(staging, name), Path.Combine(voicesDir, name));
+                placed.Add(name);
+            }
+            WriteRecord(library);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            foreach (var name in placed) Try(() => File.Delete(Path.Combine(voicesDir, name)));
+            foreach (var old in movedAside) Try(() => File.Move(Path.Combine(setAside, old), Path.Combine(voicesDir, old)));
+            throw new VoicevoxLibraryException(500, $"音声ライブラリ {library.Uuid} のインストールに失敗しました: {ex.Message}");
+        }
+
+        static void Try(Action undo)
+        {
+            try
+            {
+                undo();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    /// <summary>The voice IDs voices.json defines (none when it is missing or cannot be read).</summary>
+    private HashSet<string> ConfiguredVoiceIds()
+    {
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (JsonNode.Parse(File.ReadAllText(Path.Combine(voicesDir, "voices.json"))) is JsonObject map)
+                foreach (var (id, _) in map) ids.Add(id);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException or ArgumentException)
+        {
+            // As VoiceStore: a map that cannot be read defines no voices.
+        }
+        return ids;
     }
 
     /// <summary>Remove the library's files from the voices folder.</summary>
@@ -167,11 +254,16 @@ internal sealed partial class VoicevoxLibraries(string voicesDir, string engineU
     {
         var entry = archive.GetEntry("vvlib_manifest.json")
             ?? throw new VoicevoxLibraryException(422, $"音声ライブラリ {uuid} にvvlib_manifest.jsonが存在しません。");
+        // Bounded before it is unpacked, by its declared size and by what is read: the size in the ZIP may lie.
+        string tooLarge = $"音声ライブラリ {uuid} のvvlib_manifest.jsonが大きすぎます。";
+        if (entry.Length > MaxManifestBytes) throw new VoicevoxLibraryException(422, tooLarge);
         JsonObject manifest;
         try
         {
-            using var s = entry.Open();
-            manifest = JsonNode.Parse(s) as JsonObject ?? throw new FormatException();
+            using var buffer = new MemoryStream();
+            using (var s = entry.Open()) CopyAtMost(s, buffer, MaxManifestBytes, tooLarge);
+            buffer.Position = 0;
+            manifest = JsonNode.Parse(buffer) as JsonObject ?? throw new FormatException();
         }
         catch (Exception ex) when (ex is System.Text.Json.JsonException or FormatException or InvalidDataException)
         {
@@ -193,7 +285,7 @@ internal sealed partial class VoicevoxLibraries(string voicesDir, string engineU
         return (name, version);
     }
 
-    private static long CopyAtMost(Stream input, Stream output, long limit, string uuid)
+    private static long CopyAtMost(Stream input, Stream output, long limit, string tooLarge)
     {
         var buffer = new byte[81920];
         long total = 0;
@@ -201,7 +293,7 @@ internal sealed partial class VoicevoxLibraries(string voicesDir, string engineU
         while ((n = input.Read(buffer)) > 0)
         {
             total += n;
-            if (total > limit) throw new VoicevoxLibraryException(422, $"音声ライブラリ {uuid} が大きすぎます。");
+            if (total > limit) throw new VoicevoxLibraryException(422, tooLarge);
             output.Write(buffer, 0, n);
         }
         return total;
