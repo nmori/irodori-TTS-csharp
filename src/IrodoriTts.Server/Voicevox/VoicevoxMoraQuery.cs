@@ -105,11 +105,15 @@ internal sealed class VoicevoxMoraQuery
     /// <summary>What the whole query says (its segments' keys).</summary>
     public string Key => string.Concat(Enumerable.Range(0, Segments.Count).Select(SegmentKey));
 
-    /// <summary>The key of a phrase's accent: the segment's key and the phrase's morae.</summary>
+    /// <summary>
+    /// The key of a phrase's accent: the segment's key and place, where in it the phrase begins (in morae: the same
+    /// when the editor merges or splits other phrases) and the phrase's morae. A phrase said twice has two.
+    /// </summary>
     public string AccentKey(int phrase)
     {
         int segment = Segments.FindIndex(s => phrase >= s.First && phrase < s.First + s.Count);
-        return SegmentKey(segment) + "\u0001" + string.Concat(Phrases[phrase].Moras.Select(m => m.Text));
+        int offset = Phrases.Skip(Segments[segment].First).Take(phrase - Segments[segment].First).Sum(p => p.Moras.Count);
+        return string.Join("\u0001", SegmentKey(segment), segment, offset, string.Concat(Phrases[phrase].Moras.Select(m => m.Text)));
     }
 
     /// <summary>The text a segment says when no sentence it was read from is known: its kana, as the model reads it too.</summary>

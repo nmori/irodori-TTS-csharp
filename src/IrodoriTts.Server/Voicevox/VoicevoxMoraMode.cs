@@ -20,8 +20,10 @@ public sealed class VoicevoxReadings
     /// <summary>
     /// A sentence a query's morae were read from, and the values (each mora's vowel length and pitch) they were
     /// reported with: of sentences that read the same, the one whose speech a query's values were measured from.
+    /// Also each segment's key and text (none when not known), to say the segments a user left as they were when
+    /// another is retyped.
     /// </summary>
-    private sealed record Sentence(string Text, double[] Values);
+    private sealed record Sentence(string Text, double[] Values, (string Key, string Text)[] Segments);
 
     private readonly object _gate = new();
     private readonly object _fileGate = new();
@@ -47,7 +49,10 @@ public sealed class VoicevoxReadings
             {
                 var list = (v as JsonArray ?? []).OfType<JsonObject>()
                     .Where(o => o["text"] is JsonValue t && t.TryGetValue<string>(out _) && o["values"] is JsonArray)
-                    .Select(o => new Sentence((string)o["text"]!, ((JsonArray)o["values"]!).Select(n => n is JsonValue x && x.TryGetValue<double>(out var d) ? d : double.NaN).ToArray()))
+                    .Select(o => new Sentence((string)o["text"]!, ((JsonArray)o["values"]!).Select(n => n is JsonValue x && x.TryGetValue<double>(out var d) ? d : double.NaN).ToArray(),
+                        (o["segments"] as JsonArray ?? []).OfType<JsonArray>()
+                            .Select(p => p is [JsonValue a, JsonValue b] && a.TryGetValue<string>(out var key) && b.TryGetValue<string>(out var text) ? (key, text) : default)
+                            .Where(p => p.key is not null).ToArray()))
                     .ToList();
                 if (list.Count > 0) _sentences[k] = list;
             }
@@ -82,7 +87,8 @@ public sealed class VoicevoxReadings
     /// <summary>
     /// The text the morae of <paramref name="query"/> say: the sentence they were read from, else each segment's
     /// (the kana of a segment the user retyped). Of sentences that read the same, the one most of the query's values
-    /// were measured from (the user edits a few), else the most recent.
+    /// were measured from (the user edits a few), else the most recent. A segment left as it was is said as in the
+    /// sentence of as many segments with the most of them in place (雨、 and 飴、 read the same), else as last read.
     /// </summary>
     internal string TextOf(VoicevoxMoraQuery query)
     {
@@ -98,17 +104,39 @@ public sealed class VoicevoxReadings
                 sentences.Add(best);
                 return best.Text;
             }
-            return string.Concat(Enumerable.Range(0, query.Segments.Count).Select(s =>
-                Use(_segments, query.SegmentKey(s), out var text) ? text : query.SegmentText(s)));
+            var keys = Enumerable.Range(0, query.Segments.Count).Select(query.SegmentKey).ToArray();
+            int InPlace(Sentence s) => s.Segments.Length != keys.Length ? 0 : s.Segments.Where((p, i) => p.Key == keys[i]).Count();
+            Sentence? context = null;
+            int most = 0;
+            // The most recent first of equals.
+            for (int i = _sentences.Count - 1; i >= 0; i--)
+            {
+                var list = _sentences.GetAt(i).Value;
+                for (int j = list.Count - 1; j >= 0; j--)
+                {
+                    int n = InPlace(list[j]);
+                    if (n > most) (context, most) = (list[j], n);
+                }
+            }
+            return string.Concat(keys.Select((key, s) =>
+                context is not null && context.Segments[s].Key == key ? context.Segments[s].Text
+                : Use(_segments, key, out var text) ? text : query.SegmentText(s)));
         }
     }
 
-    /// <summary>Remember <paramref name="query"/>'s values as said of <paramref name="sentence"/> (whether anything changed).</summary>
-    private bool Add(VoicevoxMoraQuery query, string sentence)
+    /// <summary>
+    /// Remember <paramref name="query"/>'s values as said of <paramref name="sentence"/>, its segments as
+    /// <paramref name="segments"/> (null: as when that sentence was read so before) (whether anything changed).
+    /// </summary>
+    private bool Add(VoicevoxMoraQuery query, string sentence, IReadOnlyList<string>? segments)
     {
-        var heard = new Sentence(sentence, Values(query));
         var sentences = _sentences.TryGetValue(query.Key, out var kept) ? kept : [];
-        bool same = sentences.Count > 0 && sentences[^1].Text == sentence && sentences[^1].Values.SequenceEqual(heard.Values);
+        var parts = segments is null
+            ? sentences.LastOrDefault(s => s.Text == sentence)?.Segments ?? []
+            : segments.Count == query.Segments.Count ? segments.Select((text, s) => (query.SegmentKey(s), text)).ToArray() : [];
+        var heard = new Sentence(sentence, Values(query), parts);
+        bool same = sentences.Count > 0 && sentences[^1].Text == sentence && sentences[^1].Values.SequenceEqual(heard.Values)
+            && sentences[^1].Segments.SequenceEqual(heard.Segments);
         sentences.RemoveAll(s => s.Values.SequenceEqual(heard.Values));
         sentences.Add(heard);
         while (sentences.Count > MaxSentencesPerReading) sentences.RemoveAt(0);
@@ -125,7 +153,7 @@ public sealed class VoicevoxReadings
     {
         lock (_gate)
         {
-            Add(query, sentence);
+            Add(query, sentence, segments);
             for (int s = 0; s < query.Segments.Count && s < segments.Count; s++) Put(_segments, query.SegmentKey(s), segments[s], MaxSegments);
             for (int p = 0; p < query.Phrases.Count; p++) Put(_accents, AccentKey(query, p, speech), query.Phrases[p].Accent, MaxAccents);
         }
@@ -136,7 +164,7 @@ public sealed class VoicevoxReadings
     internal void Heard(VoicevoxMoraQuery query, string sentence)
     {
         bool changed;
-        lock (_gate) changed = Add(query, sentence);
+        lock (_gate) changed = Add(query, sentence, null);
         if (changed) Changed();
     }
 
@@ -194,6 +222,7 @@ public sealed class VoicevoxReadings
                     {
                         ["text"] = s.Text,
                         ["values"] = new JsonArray(s.Values.Select(v => (JsonNode)v).ToArray()),
+                        ["segments"] = new JsonArray(s.Segments.Select(p => (JsonNode)new JsonArray(p.Key, p.Text)).ToArray()),
                     }).ToArray())))),
                     ["segments"] = new JsonObject(_segments.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)kv.Value))),
                     ["accents"] = new JsonObject(_accents.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)kv.Value))),

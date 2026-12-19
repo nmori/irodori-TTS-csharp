@@ -460,6 +460,39 @@ public class MoraAlignmentTests
     }
 
     [Fact]
+    public void Readings_RecoverUntouchedSegments_FromTheirOwnSentence()
+    {
+        string file = Path.Combine(Path.GetTempPath(), $"irodori-readings-{Guid.NewGuid():N}.json");
+        try
+        {
+            // 雨、 and 飴、 both read アメ、 in one sentence; then 晴れ is retyped クモ.
+            var query = VoicevoxMoraQuery.Parse(VoicevoxMoraQuery.FromKana("ア'メ、アメ'、ハ'レ"));
+            var readings = new VoicevoxReadings(file);
+            readings.Remember(query, "雨、飴、晴れ", ["雨、", "飴、", "晴れ"], "voice");
+            readings.Save();
+            var retyped = VoicevoxMoraQuery.Parse(VoicevoxMoraQuery.FromKana("ア'メ、アメ'、ク'モ"));
+            foreach (var r in new[] { readings, new VoicevoxReadings(file) })
+                Assert.Equal("雨、飴、クモ", r.TextOf(retyped));
+        }
+        finally
+        {
+            File.Delete(file);
+        }
+    }
+
+    [Theory]
+    [InlineData("ア'メト/アメト'")]    // one segment
+    [InlineData("ア'メト、アメト'、")]  // two segments that read the same
+    public void Readings_KeepTheAccentOfEachOccurrenceOfAPhrase(string kana)
+    {
+        var query = VoicevoxMoraQuery.Parse(VoicevoxMoraQuery.FromKana(kana));
+        var readings = new VoicevoxReadings(null);
+        readings.Remember(query, "飴と雨と", ["飴と雨と"], "voice");
+        Assert.Equal(1, readings.AccentOf(query, 0, "voice"));
+        Assert.Equal(3, readings.AccentOf(query, 1, "voice"));
+    }
+
+    [Fact]
     public void Readings_AreSavedAgain_AfterAFailedWrite()
     {
         string file = Path.Combine(Path.GetTempPath(), $"irodori-readings-{Guid.NewGuid():N}.json");
