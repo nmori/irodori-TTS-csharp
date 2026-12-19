@@ -278,6 +278,8 @@ internal sealed class VoicevoxMoraMode(Task<IPhonemeRecognizer?> recognizer, Voi
             foreach (int end in words)
             {
                 bool last = end == moras.Count;
+                // A phrase does not begin with ー: its first mora is written by its vowel.
+                if ((string?)moras[start]["text"] == "ー") moras[start]["text"] = VoicevoxMoras.Text(null, (string)moras[start]["vowel"]!);
                 result.Add(new JsonObject
                 {
                     ["moras"] = new JsonArray(moras.GetRange(start, end - start).Select(m => (JsonNode)m).ToArray()),

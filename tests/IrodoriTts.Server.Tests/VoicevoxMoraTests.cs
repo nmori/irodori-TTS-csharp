@@ -125,6 +125,17 @@ public class VoicevoxMoraTests
     }
 
     [Fact]
+    public async Task AudioQuery_MakesAPhrasePerWord()
+    {
+        // 山に行きましょう heard as ヤマニーキマショー: the い of 行き is a long ニー.
+        await using var s = await Start(new FakeRecognizer("s", "a", "m", "a", "n", "i", "i", "k", "i", "m", "a", "sh", "o", "o"));
+        int style = await Style(s);
+        var query = await AudioQuery(s, "山に行きましょう", style);
+        var phrases = ((JsonArray)query["accent_phrases"]!).OfType<JsonObject>().ToList();
+        Assert.Equal(["サマニ", "イキマショー"], phrases.Select(p => string.Concat(((JsonArray)p["moras"]!).Select(m => (string)m!["text"]!))));
+    }
+
+    [Fact]
     public async Task MoraData_MeasuresTheSameValues()
     {
         await using var s = await Start(Konnichiwa());
