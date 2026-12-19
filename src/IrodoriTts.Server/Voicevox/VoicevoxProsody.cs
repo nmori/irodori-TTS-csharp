@@ -112,7 +112,16 @@ internal static class VoicevoxProsody
             {
                 var gaps = Candidates(audio, rate, joins, span);
                 var matched = MatchPauses(phrases, gaps, span, rate);
-                if (pitch) audio = ApplyPitch(audio, rate, phrases, matched, span, s);
+                if (pitch)
+                {
+                    // Where each question ends: at its pause, or the last one at the end of the speech.
+                    var ends = new List<int>();
+                    for (int i = 0; i < phrases.Count; i++)
+                    {
+                        if (phrases[i].IsInterrogative && (matched[i]?.Start ?? (i == phrases.Count - 1 ? span.End : null)) is int end) ends.Add(end);
+                    }
+                    audio = ApplyPitch(audio, rate, ends, s);
+                }
                 if (pauses) audio = ApplyPauses(audio, rate, matched, s);
             }
         }
@@ -206,21 +215,42 @@ internal static class VoicevoxProsody
         return result;
     }
 
-    private static float[] ApplyPitch(float[] audio, int rate, IReadOnlyList<VoicevoxPhrase> phrases, (int Start, int End)?[] matched,
-        (int Start, int End) span, VoicevoxProsodySettings s)
+    /// <summary>
+    /// The pitch settings on <paramref name="audio"/>: <paramref name="moraDeltas"/> (log F0 added over sample ranges:
+    /// the editor's per-mora pitch) first, then the question rise before each of <paramref name="questionEnds"/>,
+    /// pitchScale and intonationScale, as VOICEVOX applies them to the morae's pitch.
+    /// </summary>
+    private static float[] ApplyPitch(float[] audio, int rate, IReadOnlyList<int> questionEnds, VoicevoxProsodySettings s,
+        IReadOnlyList<(int Start, int End, double Delta)>? moraDeltas = null)
     {
         var f0 = Prosody.EstimateF0(audio, rate);
         var log = f0.Hz.Select(h => h > 0 ? Math.Log(h) : 0).ToArray();
         if (!log.Any(v => v > 0)) return audio;
 
+        if (moraDeltas is { Count: > 0 })
+        {
+            // Each mora's change over its frames, eased over 50 ms where it meets its neighbours'.
+            var delta = new double[log.Length];
+            foreach (var (start, end, d) in moraDeltas)
+            {
+                for (int f = Math.Max(0, (int)Math.Ceiling(start / (double)f0.Hop)); f < log.Length && f * f0.Hop < end; f++) delta[f] = d;
+            }
+            var eased = new double[log.Length];
+            for (int f = 0; f < log.Length; f++)
+            {
+                double sum = 0;
+                int n = 0;
+                for (int k = Math.Max(0, f - 2); k <= Math.Min(log.Length - 1, f + 2); k++, n++) sum += delta[k];
+                eased[f] = sum / n;
+            }
+            for (int f = 0; f < log.Length; f++) if (log[f] > 0) log[f] = Math.Max(Math.Log(Prosody.MinF0), log[f] + eased[f]);
+        }
+
         // Question rise: over the phrase's last voiced 0.15 s (at the speech's pace), up to + 0.3 at its end.
         if (s.InterrogativeUpspeak)
         {
-            for (int i = 0; i < phrases.Count; i++)
+            foreach (int stop in questionEnds)
             {
-                if (!phrases[i].IsInterrogative) continue;
-                int? end = matched[i]?.Start ?? (i == phrases.Count - 1 ? span.End : null);
-                if (end is not int stop) continue;
                 // The last voiced frame within 0.1 s before the end (a phrase may end unvoiced, as in "～ですか？").
                 int lastFrame = Math.Min(log.Length - 1, stop / f0.Hop);
                 int earliest = Math.Max(0, lastFrame - (int)(0.1 * rate / f0.Hop));
@@ -260,18 +290,29 @@ internal static class VoicevoxProsody
             double cap = VoicevoxApi.MaxSilenceSeconds * s.SpeedScale;
             return (int)Math.Round(Math.Min(seconds * s.PauseLengthScale, cap) * rate);
         }).ToList();
-        long length = audio.Length + targets.Sum(t => (long)t) - edits.Sum(g => (long)(g.End - g.Start));
-        if (length / s.SpeedScale > MaxOutputSeconds * rate) throw TooLong();
+        return ReplaceGaps(audio, rate, edits.Zip(targets).ToList(), s.SpeedScale);
+    }
+
+    /// <summary>
+    /// Each gap [Start, End) of <paramref name="audio"/> (in order, apart) made Target samples long: its own start
+    /// and end (room tone) kept, silence between them, faded where they meet the silence. An empty gap is a point
+    /// where silence is put in.
+    /// </summary>
+    private static float[] ReplaceGaps(float[] audio, int rate, IReadOnlyList<((int Start, int End) Gap, int Target)> edits, double speed)
+    {
+        if (edits.Count == 0) return audio;
+        long length = audio.Length + edits.Sum(e => (long)e.Target) - edits.Sum(e => (long)(e.Gap.End - e.Gap.Start));
+        if (length / speed > MaxOutputSeconds * rate) throw TooLong();
 
         var output = new float[length];
         int read = 0, written = 0;
         int fade = Math.Max(1, rate / 200);   // 5 ms
         for (int e = 0; e < edits.Count; e++)
         {
-            var (start, end) = edits[e];
+            var (start, end) = edits[e].Gap;
             Array.Copy(audio, read, output, written, start - read);
             written += start - read;
-            int gap = end - start, target = targets[e];
+            int gap = end - start, target = edits[e].Target;
             int head = Math.Min(gap / 2, target / 2), tail = Math.Min(gap - gap / 2, target - target / 2);
             // The gap's own start and end (its room tone), silence between them; faded where they meet the silence.
             for (int i = 0; i < head; i++) output[written + i] = audio[start + i] * Ramp(head - 1 - i);
@@ -284,4 +325,110 @@ internal static class VoicevoxProsody
 
         float Ramp(int distance) => distance >= fade ? 1f : (float)distance / fade;
     }
+
+    /// <summary>
+    /// The settings and the editor's per-mora edits on speech whose morae were found (see
+    /// <see cref="MoraAlignment"/>): each mora's pitch moved by its change in log F0 (with the question rise, pitch
+    /// and intonation, as in <see cref="Apply"/>, on top), each pause made as long as asked (pauseLength, else its
+    /// edit, else as said; × pauseLengthScale), and each consonant and vowel stretched by its edit's ratio
+    /// along with the speed (WSOLA, pitch kept). The final pause (after the last phrase) takes its edit only.
+    /// </summary>
+    /// <exception cref="ArgumentException">The result would be longer than <see cref="MaxOutputSeconds"/>.</exception>
+    public static float[] ApplyMoras(float[] audio, int rate, MoraEdits e, VoicevoxProsodySettings s)
+    {
+        if (audio.Length == 0) return audio;
+        var spans = e.Spans;
+
+        // Pitch.
+        var deltas = new List<(int, int, double)>();
+        for (int g = 0; g < spans.Length; g++)
+        {
+            for (int m = 0; m < spans[g].Moras.Length; m++)
+            {
+                if (e.PitchDelta[g][m] != 0) deltas.Add((spans[g].Moras[m].Start, spans[g].Moras[m].End, e.PitchDelta[g][m]));
+            }
+        }
+        var questions = e.QuestionEnds;
+        if (deltas.Count > 0 || s.PitchScale != 0 || s.IntonationScale != 1 || (s.InterrogativeUpspeak && questions.Count > 0))
+            audio = ApplyPitch(audio, rate, questions, s, deltas);
+
+        // Pauses.
+        var gaps = new List<((int Start, int End) Gap, int Target)>();
+        for (int g = 0; g < spans.Length; g++)
+        {
+            var gap = spans[g].Pause;
+            int measured = gap.End - gap.Start;
+            bool final = g == spans.Length - 1;
+            // As VOICEVOX orders them: pauseLength replaces every pause's length, edited or not, then the scale.
+            double seconds = (final ? null : s.PauseLength) ?? e.PauseSeconds[g] ?? measured / (double)rate;
+            if (!final) seconds *= s.PauseLengthScale;
+            int target = (int)Math.Round(Math.Min(Math.Max(0, seconds), VoicevoxApi.MaxSilenceSeconds * s.SpeedScale) * rate);
+            if (target != measured) gaps.Add((gap, target));
+        }
+        audio = ReplaceGaps(audio, rate, gaps, s.SpeedScale);
+        // Where a sample of the speech is now: after each changed pause, moved by the change. A mora's end at an empty
+        // pause stays before the silence put in there; the next mora's start goes after it.
+        int Moved(int p, bool isEnd)
+        {
+            int at = p;
+            foreach (var (gap, target) in gaps)
+            {
+                if (gap.End < p || gap.End == p && (!isEnd || gap.Start < p)) at += target - (gap.End - gap.Start);
+            }
+            return at;
+        }
+
+        // Lengths and speed: every consonant and vowel a piece of its own, the rest at the speed alone.
+        var pieces = new List<StretchPiece>();
+        bool stretched = s.SpeedScale != 1;
+        int done = 0;
+        void Piece(int start, int end, double ratio)
+        {
+            start = Math.Max(start, done);
+            end = Math.Min(Math.Max(end, start), audio.Length);
+            if (start > done) pieces.Add(new StretchPiece(done, start, (int)Math.Round((start - done) / s.SpeedScale)));
+            pieces.Add(new StretchPiece(start, end, (int)Math.Round((end - start) * ratio / s.SpeedScale)));
+            done = end;
+        }
+        for (int g = 0; g < spans.Length; g++)
+        {
+            for (int m = 0; m < spans[g].Moras.Length; m++)
+            {
+                var mora = spans[g].Moras[m];
+                double c = e.ConsonantRatio[g][m], v = e.VowelRatio[g][m];
+                if (c != 1 || v != 1) stretched = true;
+                Piece(Moved(mora.Start, false), Moved(mora.VowelStart, false), c);
+                Piece(Moved(mora.VowelStart, false), Moved(mora.End, true), v);
+            }
+        }
+        if (!stretched) return audio;
+        if (done < audio.Length) pieces.Add(new StretchPiece(done, audio.Length, (int)Math.Round((audio.Length - done) / s.SpeedScale)));
+        if (pieces.Sum(p => (long)p.Length) > MaxOutputSeconds * rate) throw TooLong();
+        return TimeStretch.Apply(audio, rate, pieces);
+    }
+}
+
+/// <summary>The editor's per-mora edits of a query, against what the speech measures (see <see cref="VoicevoxProsody.ApplyMoras"/>).</summary>
+internal sealed record MoraEdits
+{
+    /// <summary>Where the morae and pauses are in the speech.</summary>
+    public required SegmentSpan[] Spans { get; init; }
+
+    /// <summary>Per segment and mora: the consonant's and the vowel's length as edited ÷ as said (1: unchanged).</summary>
+    public required double[][] ConsonantRatio { get; init; }
+    public required double[][] VowelRatio { get; init; }
+
+    /// <summary>Per segment and mora: log F0 to add (0: unchanged).</summary>
+    public required double[][] PitchDelta { get; init; }
+
+    /// <summary>Per segment: the pause after it as edited, in seconds (null: unchanged).</summary>
+    public required double?[] PauseSeconds { get; init; }
+
+    /// <summary>Where each phrase ending in a question mark ends in the speech (samples), for the question rise.</summary>
+    public required IReadOnlyList<int> QuestionEnds { get; init; }
+
+    /// <summary>Whether any mora or pause is edited.</summary>
+    public bool Any =>
+        ConsonantRatio.Any(r => r.Any(x => x != 1)) || VowelRatio.Any(r => r.Any(x => x != 1))
+        || PitchDelta.Any(r => r.Any(x => x != 0)) || PauseSeconds.Any(p => p is not null);
 }

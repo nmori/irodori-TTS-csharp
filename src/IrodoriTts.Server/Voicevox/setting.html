@@ -95,10 +95,20 @@
     </fieldset>
   </section>
 
+  <section>
+    <h2>モーラ・音素の調整 <span class="tag">再起動で反映</span></h2>
+    <p class="hint">エディタで、モーラごとの音の高さと、子音・母音・句読点の長さを調整できるようにします。Irodori-TTS はモーラを持たないので、文を入れた時点で一度合成し、その音声から読み（モーラ）と長さ・高さを読み取ります。調整した分だけ、その音声を加工して鳴らします。</p>
+    <fieldset id="mora_editing">
+      <legend>モーラ・音素の調整</legend>
+      <label class="choice"><input type="radio" name="mora_editing" value="off"><span>使わない<span class="sub">再生のときに合成します（今までどおり）</span></span></label>
+      <label class="choice"><input type="radio" name="mora_editing" value="on"><span>使う<span class="sub">文を入れるたびに合成が走ります（CPU の v5 では 1 文に十数秒）。初回に音素認識のモデル（約 120 MB）を取得します。アクセントの型の変更は、音の高さの加工で近づけるだけです。読みの認識を間違えることもあります</span></span></label>
+    </fieldset>
+  </section>
+
   <div id="saved"></div>
 </main>
 <script>
-const keys = ["quality", "gpu_backend", "gpu_precision", "cpu_v4_model"];
+const keys = ["quality", "gpu_backend", "gpu_precision", "cpu_v4_model", "mora_editing"];
 const $ = id => document.getElementById(id);
 const modeName = useGpu => useGpu ? "GPU モード" : "CPU モード";
 

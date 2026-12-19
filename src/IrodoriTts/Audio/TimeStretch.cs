@@ -23,10 +23,53 @@ public static class TimeStretch
         if (speed == 1 || mono.Length == 0) return mono;
         int outLength = (int)Math.Round(mono.Length / speed);
         if (outLength == 0) return [];
+        return Stretch(mono, sampleRate, outLength, t => t * speed);
+    }
 
+    /// <summary>
+    /// <paramref name="mono"/> with each piece [Start, End) said in <see cref="StretchPiece.Length"/> samples (0
+    /// leaves it out); the rest keeps its pace. The pieces are in order and do not overlap.
+    /// </summary>
+    public static float[] Apply(float[] mono, int sampleRate, IReadOnlyList<StretchPiece> pieces)
+    {
+        // The whole input as pieces: those given, and the stretches between them at their own length.
+        var all = new List<StretchPiece>();
+        int at = 0;
+        foreach (var p in pieces)
+        {
+            if (p.Start < at || p.End < p.Start || p.End > mono.Length || p.Length < 0)
+                throw new ArgumentException("The pieces must be in order, inside the input, and not overlap.", nameof(pieces));
+            if (p.Start > at) all.Add(new StretchPiece(at, p.Start, p.Start - at));
+            all.Add(p);
+            at = p.End;
+        }
+        if (at < mono.Length) all.Add(new StretchPiece(at, mono.Length, mono.Length - at));
+        if (all.All(p => p.Length == p.End - p.Start) || mono.Length == 0) return mono;
+
+        var outStart = new long[all.Count + 1];
+        for (int i = 0; i < all.Count; i++) outStart[i + 1] = outStart[i] + all[i].Length;
+        if (outStart[^1] > int.MaxValue) throw new ArgumentException("The output would be too long.", nameof(pieces));
+        int outLength = (int)outStart[^1];
+        if (outLength == 0) return [];
+        int piece = 0;
+        // Output positions are asked for in increasing order: the piece only moves forward.
+        double SourceAt(double t)
+        {
+            while (piece + 1 < all.Count && t >= outStart[piece + 1]) piece++;
+            var p = all[piece];
+            return p.Length == 0 ? p.End : p.Start + (t - outStart[piece]) * (p.End - p.Start) / p.Length;
+        }
+        return Stretch(mono, sampleRate, outLength, SourceAt);
+    }
+
+    /// <summary>
+    /// WSOLA: <paramref name="outLength"/> samples, the output's frame at time t read near input position
+    /// <paramref name="sourceAt"/>(t) (asked in increasing t).
+    /// </summary>
+    private static float[] Stretch(float[] mono, int sampleRate, int outLength, Func<double, double> sourceAt)
+    {
         int n = Math.Max(4, (int)(sampleRate * WindowSeconds) / 2 * 2);
         int hs = n / 2;
-        double ha = hs * speed;
         int tol = Math.Max(1, (int)(sampleRate * ToleranceSeconds));
         var window = new float[n];
         for (int i = 0; i < n; i++) window[i] = (float)(0.5 - 0.5 * Math.Cos(2 * Math.PI * i / n));   // periodic: halves sum to 1
@@ -41,7 +84,7 @@ public static class TimeStretch
         int previous = 0;
         for (int k = 0; k * hs < outLength; k++)
         {
-            int nominal = (int)Math.Round(k * ha);
+            int nominal = (int)Math.Round(sourceAt(k * (double)hs));
             int position = nominal;
             if (k > 0)
             {
@@ -72,3 +115,6 @@ public static class TimeStretch
         return result;
     }
 }
+
+/// <summary>A piece [Start, End) of the input of <see cref="TimeStretch.Apply(float[], int, IReadOnlyList{StretchPiece})"/>, said in Length samples.</summary>
+public readonly record struct StretchPiece(int Start, int End, int Length);

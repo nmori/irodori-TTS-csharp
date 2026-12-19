@@ -36,4 +36,29 @@ public class TimeStretchTests
         Assert.Same(x, TimeStretch.Apply(x, Rate, 1.0));
         Assert.Throws<ArgumentOutOfRangeException>(() => TimeStretch.Apply(x, Rate, 0));
     }
+
+    [Fact]
+    public void Pieces_StretchOnlyThemselves()
+    {
+        // A 180 Hz tone, then 220 Hz: the first half said twice as long, the second as it is.
+        var x = Tone(180, 0.5).Concat(Tone(220, 0.5)).ToArray();
+        int half = x.Length / 2;
+        var y = TimeStretch.Apply(x, Rate, [new StretchPiece(0, half, 2 * half)]);
+        Assert.Equal(3 * half, y.Length);
+        var f0 = Prosody.EstimateF0(y, Rate);
+        double Mean(double from, double to) => f0.Hz.Where((h, i) => h > 0 && i * f0.Hop >= from * Rate && i * f0.Hop < to * Rate).Average();
+        Assert.InRange(Mean(0.1, 0.9), 178, 182);
+        Assert.InRange(Mean(1.1, 1.45), 218, 222);
+        double rms = Math.Sqrt(y.Skip(Rate / 10).SkipLast(Rate / 10).Average(v => (double)v * v));
+        Assert.InRange(rms, 0.5 / Math.Sqrt(2) * 0.95, 0.5 / Math.Sqrt(2) * 1.05);
+    }
+
+    [Fact]
+    public void Pieces_OfZeroLengthAreLeftOut_AndNoChangeIsTheInput()
+    {
+        var x = Tone(200, 1.0);
+        Assert.Equal(x.Length - Rate / 4, TimeStretch.Apply(x, Rate, [new StretchPiece(Rate / 4, Rate / 2, 0)]).Length);
+        Assert.Same(x, TimeStretch.Apply(x, Rate, [new StretchPiece(0, 100, 100)]));
+        Assert.Throws<ArgumentException>(() => TimeStretch.Apply(x, Rate, [new StretchPiece(100, 200, 50), new StretchPiece(150, 300, 50)]));
+    }
 }

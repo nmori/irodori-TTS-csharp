@@ -30,6 +30,8 @@ if (voicevox)
 IrodoriTts.Server.Voicevox.VoicevoxSettingsStore? voicevoxSettings = null;
 IrodoriTts.Server.Voicevox.VoicevoxUserDict? voicevoxUserDict = null;
 Task<IrodoriTts.Text.Kanalizer?>? voicevoxKanalizer = null;
+Task<IrodoriTts.Audio.IPhonemeRecognizer?>? voicevoxPhonemes = null;
+IrodoriTts.Server.Voicevox.VoicevoxReadings? voicevoxReadings = null;
 List<string> voicevoxNotes = [];
 var discreteWebGpuOnce = new Lazy<bool>(HasDiscreteWebGpu);
 if (voicevox)
@@ -53,6 +55,27 @@ if (voicevox)
             return null;
         }
     });
+    // Editing morae (setting mora_editing): the phoneme recognizer (~120 MB, fetched once), and what the sentences
+    // read as, kept next to the settings.
+    if (voicevoxSettings.Running.MoraEditingOn)
+    {
+        voicevoxPhonemes = Task.Run<IrodoriTts.Audio.IPhonemeRecognizer?>(async () =>
+        {
+            try
+            {
+                var recognizer = await IrodoriTts.Onnx.PhonemeCtc.LoadAsync();
+                Console.WriteLine("[voicevox] mora editing on: the phoneme recognizer is ready");
+                return recognizer;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[voicevox] morae cannot be edited: the phoneme recognizer could not be loaded ({ex.GetBaseException().Message})");
+                return null;
+            }
+        });
+        voicevoxReadings = new(Path.Combine(VoicevoxDataDir(), "voicevox-readings.json"));
+        if (voicevoxReadings.LoadError is string readingsError) Console.WriteLine($"[voicevox] {readingsError}");
+    }
     bool useGpu = opts.ContainsKey("use_gpu");
     bool discreteWebGpu = useGpu && discreteWebGpuOnce.Value;
     voicevoxNotes = IrodoriTts.Server.Voicevox.VoicevoxStartup.Apply(opts, voicevoxSettings.Running, useGpu,
@@ -301,12 +324,15 @@ try
             Settings = voicevoxSettings!,
             UserDict = voicevoxUserDict!,
             Kanalizer = voicevoxKanalizer,
+            Phonemes = voicevoxPhonemes,
+            Readings = voicevoxReadings ?? new(null),
             UseGpu = opts.ContainsKey("use_gpu"),
             HasDiscreteWebGpu = () => discreteWebGpuOnce.Value,
             StartupNotes = voicevoxNotes,
         } : null,
     }, served);
     app.Lifetime.ApplicationStopping.Register(stopping.Cancel);
+    app.Lifetime.ApplicationStopping.Register(() => voicevoxReadings?.Save());
     Console.WriteLine($"[server] Irodori-TTS C# server listening on http://{options.Host}:{options.Port} (model='{options.ModelName}', voices='{Path.GetFullPath(options.VoicesDir)}')");
     if (voicevox) Console.WriteLine($"[voicevox] VOICEVOX ENGINE compatible API on; the model loads in the background ({(opts.ContainsKey("use_gpu") ? "GPU" : "CPU")} mode)");
     bool warm = !opts.ContainsKey("no-warmup");

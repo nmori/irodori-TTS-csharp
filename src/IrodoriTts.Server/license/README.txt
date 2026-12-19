@@ -74,6 +74,9 @@ voices\*.wav（女声1〜6, 男声1〜4）
         各モデルの Hugging Face のページにある GEMMA_TERMS_OF_USE.md などを確認してください
     VOICEVOX/kanalizer-model（VOICEVOX 版で英単語をカタカナ読みにするモデル、約 4 MB）
         MIT License（kanalizer_MIT.txt）
+    mikasa0231/japanese-hubert-base-phoneme-ctc-v4-onnx（VOICEVOX 版でモーラ・音素の調整をオンにしたときの音素認識のモデル、約 120 MB）
+        Apache License 2.0（japanese-hubert-phoneme-ctc_Apache-2.0.txt）。元のモデル: prj-beatrice/japanese-hubert-base-phoneme-ctc-v4、
+        rinna/japanese-hubert-base（Copyright rinna Co., Ltd., Apache License 2.0）
     CUDA 版 LibTorch（NVIDIA の PC で初回に取得。nuget.org の libtorch-cuda-12.8-win-x64）
         PyTorch の BSD-3-Clause と NVIDIA の CUDA / cuDNN の再頒布条件に従います
     ffmpeg（response_format "mp3" / "aac" のときだけ、PATH にあるもの、または IRODORI_FFMPEG を別のプロセスとして実行します。

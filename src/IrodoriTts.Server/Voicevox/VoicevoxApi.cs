@@ -30,6 +30,15 @@ public sealed class VoicevoxOptions
     /// </summary>
     public Task<IrodoriTts.Text.Kanalizer?>? Kanalizer { get; init; }
 
+    /// <summary>
+    /// The phoneme recognizer for editing morae (settings: mora_editing on), loading in the background at start-up;
+    /// null (or a null result: it could not be loaded) leaves the morae as they are without it.
+    /// </summary>
+    public Task<IPhonemeRecognizer?>? Phonemes { get; init; }
+
+    /// <summary>What the sentences read as (see <see cref="VoicevoxReadings"/>; in memory only unless a file is given).</summary>
+    public VoicevoxReadings Readings { get; init; } = new(null);
+
     /// <summary>Started in VOICEVOX's GPU mode (--use_gpu).</summary>
     public bool UseGpu { get; init; }
 
@@ -60,6 +69,10 @@ internal sealed record RenderJob
     public IReadOnlyList<string> Pieces { get; init; } = [];
     public string Steps { get; init; } = "default";
     public System.Diagnostics.Stopwatch Clock { get; } = System.Diagnostics.Stopwatch.StartNew();
+
+    /// <summary>The query's morae, when they are edited (see <see cref="VoicevoxMoraMode"/>); null otherwise.</summary>
+    public VoicevoxMoraQuery? Moras { get; init; }
+    public IPhonemeRecognizer? Recognizer { get; init; }
 }
 
 /// <summary>
@@ -71,8 +84,10 @@ internal sealed record RenderJob
 ///   dictionary's readings put in;</item>
 /// <item>/synthesis reads it back, synthesizes it and applies pitchScale, intonationScale, the question rise, the
 ///   pauses and speedScale (see <see cref="VoicevoxProsody"/>), volumeScale, the leading and trailing silence,
-///   outputSamplingRate and outputStereo. Per-mora pitch and lengths are not supported (the model has no morae), and
-///   the manifest says so, so the editor greys them out.</item>
+///   outputSamplingRate and outputStereo;</item>
+/// <item>with the setting mora_editing on, the accent phrases carry the morae read from the speech, and the editor's
+///   per-mora pitch and lengths are applied (see <see cref="VoicevoxMoraMode"/>); off, the model having no morae, the
+///   manifest says they cannot be adjusted, so the editor greys them out.</item>
 /// </list>
 /// </summary>
 internal static class VoicevoxApi
@@ -141,7 +156,9 @@ internal static class VoicevoxApi
         // The editor links to the engine's URL (multi-engine dialog) and shows the terms (help menu), and opens their
         // links in the browser: both lead to the settings page, at the port VOICEVOX started the engine on.
         string settingsUrl = SettingsUrl(o.Host, o.Port);
-        var manifest = new Lazy<JsonObject>(() => VoicevoxManifest.Build(vv.LicenseDir, settingsUrl));
+        // Mora editing follows the setting the engine started with: the editor read the manifest then.
+        var moraMode = vv.Settings.Running.MoraEditingOn && vv.Phonemes is { } phonemes ? new VoicevoxMoraMode(phonemes, vv.Readings) : null;
+        var manifest = new Lazy<JsonObject>(() => VoicevoxManifest.Build(vv.LicenseDir, settingsUrl, moraMode is not null));
 
         MapSettings(app, o, vv, models);
 
@@ -247,10 +264,14 @@ internal static class VoicevoxApi
             return loading.IsCompletedSuccessfully && loading.Result is { } kanalizer ? IrodoriTts.Text.KatakanaEnglish.Apply(text, kanalizer) : text;
         }
 
-        app.MapPost("/audio_query", async (HttpRequest r) =>
+        app.MapPost("/audio_query", async (HttpContext ctx) =>
         {
-            if (StyleIdOf(r) is not int id || FindStyle(id) is null) return Detail(404, "該当するスタイルが見つかりません。");
-            var phrases = VoicevoxText.ToAccentPhrases(await Reading(r, r.Query["text"].ToString()));
+            var r = ctx.Request;
+            if (StyleIdOf(r) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
+            string reading = await Reading(r, r.Query["text"].ToString());
+            var (read, error) = await MoraPhrases(ctx, style, reading);
+            if (error is not null) return error;
+            var phrases = read ?? VoicevoxText.ToAccentPhrases(reading);
             return Results.Json(new JsonObject
             {
                 ["accent_phrases"] = phrases,
@@ -264,24 +285,80 @@ internal static class VoicevoxApi
                 ["pauseLengthScale"] = 1.0,
                 ["outputSamplingRate"] = SampleRate,
                 ["outputStereo"] = false,
-                ["kana"] = VoicevoxText.Kana(phrases),
+                ["kana"] = read is not null ? VoicevoxMoraQuery.Kana(phrases) : VoicevoxText.Kana(phrases),
             });
         });
 
-        app.MapPost("/accent_phrases", async (HttpRequest r) =>
+        app.MapPost("/accent_phrases", async (HttpContext ctx) =>
         {
-            if (StyleIdOf(r) is not int id || FindStyle(id) is null) return Detail(404, "該当するスタイルが見つかりません。");
+            var r = ctx.Request;
+            if (StyleIdOf(r) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
             bool isKana = r.Query["is_kana"].ToString().Equals("true", StringComparison.OrdinalIgnoreCase);
             string text = r.Query["text"].ToString();
-            return Results.Json(VoicevoxText.ToAccentPhrases(isKana ? text : await Reading(r, text), isKana));
+            if (isKana && moraMode is not null)
+            {
+                // The editor sends a phrase's retyped reading so; it measures the sentence with /mora_data next.
+                return VoicevoxMoraQuery.FromKana(text) is { } fromKana ? Results.Json(fromKana)
+                    : Detail(400, $"読みを解釈できませんでした（カタカナと ' / 、 _ ？ で書いてください）: {text}");
+            }
+            if (isKana) return Results.Json(VoicevoxText.ToAccentPhrases(text, true));
+            string reading = await Reading(r, text);
+            var (read, error) = await MoraPhrases(ctx, style, reading);
+            return error ?? Results.Json(read ?? VoicevoxText.ToAccentPhrases(reading));
         });
 
-        // Pitch and lengths are the model's own: the phrases go back unchanged.
-        async Task<IResult> Echo(HttpRequest r) =>
-            await JsonNode.ParseAsync(r.Body) is JsonArray phrases ? Results.Json(phrases) : Detail(422, "アクセント句のリストを送ってください。");
-        app.MapPost("/mora_data", (Delegate)Echo);
-        app.MapPost("/mora_length", (Delegate)Echo);
-        app.MapPost("/mora_pitch", (Delegate)Echo);
+        // The morae's lengths and pitch as the speech of their sentence measures them (mora editing; otherwise the
+        // model's own, and the phrases go back unchanged).
+        async Task<IResult> MoraData(HttpContext ctx, bool lengths, bool pitch)
+        {
+            if (StyleIdOf(ctx.Request) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
+            JsonArray? phrases;
+            try
+            {
+                phrases = await JsonNode.ParseAsync(ctx.Request.Body) as JsonArray;
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                phrases = null;
+            }
+            if (phrases is null) return Detail(422, "アクセント句のリストを送ってください。");
+            if (moraMode is null) return Results.Json(phrases);
+            var (job, error) = await Plan(ctx, style, new JsonObject { ["accent_phrases"] = phrases.DeepClone() });
+            if (job is null) return error!;
+            if (job.Moras is not { } moras || job.Recognizer is not { } recognizer || job.Engine is null) return Results.Json(phrases);
+            var (speech, failed) = await Kept(ctx, job);
+            if (speech is null) return failed!;
+            var (_, measured) = await Task.Run(() => VoicevoxMoraMode.Measure(speech, moras, recognizer));
+            return Results.Json(moras.WithValues(phrases, measured, lengths, pitch, i => moraMode.Readings.AccentOf(moras, i)));
+        }
+        app.MapPost("/mora_data", (Delegate)((HttpContext ctx) => MoraData(ctx, true, true)));
+        app.MapPost("/mora_length", (Delegate)((HttpContext ctx) => MoraData(ctx, true, false)));
+        app.MapPost("/mora_pitch", (Delegate)((HttpContext ctx) => MoraData(ctx, false, true)));
+
+        // Mora editing: the accent phrases of a sentence as the model says it (synthesized now and kept for
+        // /synthesis), with the lengths and pitch it measures. Null phrases (and no error): not editing morae.
+        async Task<(JsonArray? Phrases, IResult? Error)> MoraPhrases(HttpContext ctx, VoicevoxStyle style, string reading)
+        {
+            if (moraMode is null || string.IsNullOrWhiteSpace(reading)) return (null, null);
+            var (job, error) = await Plan(ctx, style, new JsonObject(), reading);
+            if (job is null) return (null, error);
+            if (job.Recognizer is not { } recognizer || job.Engine is null) return (null, null);
+            var (speech, failed) = await Kept(ctx, job);
+            if (speech is null) return (null, failed);
+            return (await Task.Run(() =>
+            {
+                var (phrases, segments) = VoicevoxMoraMode.Read(speech, reading, recognizer);
+                var read = VoicevoxMoraQuery.Parse(phrases);
+                var (_, measured) = VoicevoxMoraMode.Measure(speech, read, recognizer);
+                var valued = read.WithValues(phrases, measured, true, true);
+                // Each phrase's accent where its pitch falls.
+                var final = VoicevoxMoraQuery.Parse(valued);
+                for (int i = 0; i < final.Phrases.Count; i++)
+                    valued[i]!["accent"] = VoicevoxMoraQuery.EstimateAccent(final.Phrases[i].Moras.Select(m => m.Pitch).ToList());
+                moraMode.Readings.Remember(VoicevoxMoraQuery.Parse(valued), reading, segments);
+                return valued;
+            }), null);
+        }
 
         app.MapPost("/validate_kana", () => Results.Json(true));
 
@@ -461,7 +538,7 @@ internal static class VoicevoxApi
                 query = null;
             }
             if (query is null) return Detail(422, "AudioQuery を JSON で送ってください。");
-            var (job, error) = Plan(ctx, baseStyle, query);
+            var (job, error) = await Plan(ctx, baseStyle, query);
             if (job is null) return error!;
             if (job.Request is { } req)
             {
@@ -498,7 +575,7 @@ internal static class VoicevoxApi
         // Synthesize the sentence of an AudioQuery in a style and apply the query's output settings.
         async Task<(byte[] Wav, IResult? Error)> Render(HttpContext ctx, VoicevoxStyle style, JsonObject query)
         {
-            var (job, error) = Plan(ctx, style, query);
+            var (job, error) = await Plan(ctx, style, query);
             if (job is null) return ([], error);
             var (speech, rate, failed) = await Speech(ctx, job);
             if (failed is not null) return ([], failed);
@@ -507,13 +584,29 @@ internal static class VoicevoxApi
             return (Wav(job.Stereo ? [mono, mono] : [mono], job.OutputRate), null);
         }
 
-        // Check the query's settings and prepare the model's request (null when there is no text to say).
-        (RenderJob? Job, IResult? Error) Plan(HttpContext ctx, VoicevoxStyle style, JsonObject query)
+        // Check the query's settings and prepare the model's request (null when there is no text to say). The text is
+        // the accent phrases' (with mora editing: the sentence their morae were read from), or textOverride.
+        async Task<(RenderJob? Job, IResult? Error)> Plan(HttpContext ctx, VoicevoxStyle style, JsonObject query, string? textOverride = null)
         {
             static double Num(JsonNode? node, double fallback) =>
                 node is JsonValue v && v.TryGetValue<double>(out var d) ? d : fallback;
 
-            string text = VoicevoxText.FromAccentPhrases(query["accent_phrases"]);
+            VoicevoxMoraQuery? moras = null;
+            IPhonemeRecognizer? recognizer = moraMode is null ? null : await moraMode.RecognizerAsync();
+            string text;
+            if (textOverride is not null)
+            {
+                text = VoicevoxText.Normalize(textOverride);
+            }
+            else if (recognizer is not null)
+            {
+                moras = VoicevoxMoraQuery.Parse(query["accent_phrases"]);
+                text = VoicevoxText.Normalize(moraMode!.Readings.TextOf(moras));
+            }
+            else
+            {
+                text = VoicevoxText.FromAccentPhrases(query["accent_phrases"]);
+            }
             if (text.Length > ServerApp.MaxInputChars) return (null, Detail(422, $"文章は {ServerApp.MaxInputChars} 文字までです（{text.Length} 文字）。"));
             double speed = Num(query["speedScale"], 1.0);
             double volume = Num(query["volumeScale"], 1.0);
@@ -543,6 +636,8 @@ internal static class VoicevoxApi
                 Stereo = stereo,
                 Prosody = prosody,
                 Phrases = VoicevoxProsody.Phrases(query["accent_phrases"]),
+                Moras = moras,
+                Recognizer = recognizer,
             };
             if (text.Length == 0) return (job, null);
 
@@ -583,8 +678,18 @@ internal static class VoicevoxApi
             }, null);
         }
 
-        // The speech at the model's rate: each piece synthesized, joined, and the prosody settings applied.
+        // The speech at the model's rate: each piece synthesized, joined, and the prosody settings (and with mora
+        // editing, the morae's edits) applied.
         async Task<(float[] Speech, int Rate, IResult? Error)> Speech(HttpContext ctx, RenderJob job)
+        {
+            if (job.Moras is not null && job.Engine is not null) return await MoraSpeech(ctx, job);
+            var (raw, error) = await Raw(ctx, job);
+            if (raw is null) return ([], SampleRate, error);
+            return await PostProcess(job, raw.Audio, raw.Rate, raw.Joins.ToList());
+        }
+
+        // The model's speech for the job's text, as it said it.
+        async Task<(MoraSpeech? Speech, IResult? Error)> Raw(HttpContext ctx, RenderJob job)
         {
             var audio = new List<float>();
             var joins = new List<int>();
@@ -605,10 +710,65 @@ internal static class VoicevoxApi
                 }
                 catch (Exception ex)
                 {
-                    return ([], rate, SynthesisError(ctx, ex));
+                    return (null, SynthesisError(ctx, ex));
                 }
             }
-            return await PostProcess(job, [.. audio], rate, joins);
+            return (new MoraSpeech([.. audio], rate, joins), null);
+        }
+
+        // Mora editing: the speech of the job's text, kept from /audio_query or /mora_data (or made and kept now).
+        async Task<(MoraSpeech? Speech, IResult? Error)> Kept(HttpContext ctx, RenderJob job)
+        {
+            var morph = job.Request?.Morph;
+            string key = string.Join("\n", job.Style.Id, job.Style.ModelId, job.Steps,
+                morph is null ? "" : $"{morph.Rate}|{string.Join(",", morph.RefWavs ?? [])}|{string.Join(",", morph.RefLatents ?? [])}|{morph.RefEmbed}",
+                job.Text);
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    return (await moraMode!.SpeechAsync(key, async () =>
+                    {
+                        var (speech, error) = await Raw(ctx, job);
+                        return speech ?? throw new RenderFailed(error!);
+                    }), null);
+                }
+                catch (RenderFailed failed)
+                {
+                    // Another request's synthesis, which stopped when it went away: make it again for this one.
+                    if (attempt == 0 && !ctx.RequestAborted.IsCancellationRequested && failed.Result == Results.Empty) continue;
+                    return (null, failed.Result);
+                }
+            }
+        }
+
+        async Task<(float[] Speech, int Rate, IResult? Error)> MoraSpeech(HttpContext ctx, RenderJob job)
+        {
+            var moras = job.Moras!;
+            var recognizer = job.Recognizer!;
+            var (speech, error) = await Kept(ctx, job);
+            if (speech is null) return ([], SampleRate, error);
+            var (spans, measured) = await Task.Run(() => VoicevoxMoraMode.Measure(speech, moras, recognizer));
+            // The values were taken from the base style's speech: morphed speech is measured against it.
+            var baseline = measured;
+            if (job.Request?.Morph is not null)
+            {
+                var plain = job.Request.Clone();
+                plain.Morph = null;
+                var (own, ownError) = await Kept(ctx, job with { Request = plain });
+                if (own is null) return ([], SampleRate, ownError);
+                baseline = (await Task.Run(() => VoicevoxMoraMode.Measure(own, moras, recognizer))).Measured;
+            }
+            var edits = moras.Edits(baseline, spans);
+            if (!edits.Any) return await PostProcess(job, speech.Audio, speech.Rate, speech.Joins.ToList());
+            try
+            {
+                return (await Task.Run(() => VoicevoxProsody.ApplyMoras(speech.Audio, speech.Rate, edits, job.Prosody)), speech.Rate, null);
+            }
+            catch (ArgumentException ex)
+            {
+                return ([], speech.Rate, Detail(422, ex.Message));
+            }
         }
 
         async Task<(float[] Speech, int Rate, IResult? Error)> PostProcess(RenderJob job, float[] speech, int rate, List<int> joins)
@@ -683,12 +843,13 @@ internal static class VoicevoxApi
             if (ctx.Request.Query["start_offset"].ToString() is { Length: > 0 } so
                 && (!double.TryParse(so, NumberStyles.Float, CultureInfo.InvariantCulture, out offset) || !double.IsFinite(offset) || offset < 0))
                 return Detail(422, "start_offset には 0 以上の秒数を指定してください。");
-            var (job, error) = Plan(ctx, style, query);
+            var (job, error) = await Plan(ctx, style, query);
             if (job is null) return error!;
             int channels = job.Stereo ? 2 : 1;
 
+            // With mora editing the speech is kept (and edited as a whole): made, or taken, first.
             bool live = job.Engine is not null && job.Request is not null && job.Pieces.Count == 1 && job.OutputRate == SampleRate
-                && !VoicevoxProsody.Changes(job.Prosody, job.Phrases);
+                && job.Moras is null && !VoicevoxProsody.Changes(job.Prosody, job.Phrases);
             if (live)
             {
                 using var stop = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
@@ -1056,4 +1217,10 @@ internal static class VoicevoxApi
             モデルの利用条件は、各モデル（Aratako/Irodori-TTS-* と Aratako/Semantic-DACVAE-Japanese-32dim）のモデルカードに従います。
             """;
     }
+}
+
+/// <summary>A synthesis that failed, with the answer to give for it.</summary>
+internal sealed class RenderFailed(IResult result) : Exception("The synthesis failed.")
+{
+    public IResult Result { get; } = result;
 }

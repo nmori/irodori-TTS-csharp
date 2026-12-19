@@ -6,7 +6,8 @@ namespace IrodoriTts.Server.Voicevox;
 /// <summary>
 /// The engine's own settings for the VOICEVOX mode, changed on its settings page (GET /setting) and kept in
 /// voicevox-settings.json next to the voices folder (outside the engine's folder, which VOICEVOX replaces on update).
-/// The quality applies to the next synthesis; the rest choose how the engine loads, so they apply at its next start.
+/// The quality applies to the next synthesis; the rest choose how the engine loads (and what the editor is told it
+/// can do), so they apply at its next start.
 /// Whether the GPU is used at all is VOICEVOX's engine mode (--use_gpu), not a setting of this file.
 /// </summary>
 public sealed record VoicevoxSettings
@@ -23,10 +24,20 @@ public sealed record VoicevoxSettings
     /// <summary>CPU mode: the v4 model, meanflow (v4.1-Small-MF, 4 steps) or standard (v4.1-Small, 40 steps).</summary>
     public string CpuV4Model { get; init; } = "meanflow";
 
+    /// <summary>
+    /// off / on: editing each mora's lengths and pitch in the editor (see <see cref="VoicevoxMoraMode"/>). On, the
+    /// sentence is synthesized as soon as it is typed (to read its morae), and the phoneme recognizer (about 120 MB)
+    /// is fetched once.
+    /// </summary>
+    public string MoraEditing { get; init; } = "off";
+
+    public bool MoraEditingOn => MoraEditing == "on";
+
     public static readonly string[] Qualities = ["fast", "standard", "quality"];
     public static readonly string[] GpuBackends = ["auto", "cuda", "webgpu"];
     public static readonly string[] GpuPrecisions = ["auto", "bf16", "fp32"];
     public static readonly string[] CpuV4Models = ["meanflow", "standard"];
+    public static readonly string[] OnOff = ["off", "on"];
 
     /// <summary>
     /// Sampling steps of the quality, for RF and for MeanFlow checkpoints (null: the checkpoint's default, 40 / 4).
@@ -40,7 +51,9 @@ public sealed record VoicevoxSettings
 
     /// <summary>Whether the settings that apply at start-up differ (the engine has to be restarted for them).</summary>
     public bool NeedsRestartFrom(VoicevoxSettings running) =>
-        GpuBackend != running.GpuBackend || GpuPrecision != running.GpuPrecision || CpuV4Model != running.CpuV4Model;
+        GpuBackend != running.GpuBackend || GpuPrecision != running.GpuPrecision || CpuV4Model != running.CpuV4Model
+        // The editor reads the manifest (whether morae can be edited) when it starts the engine.
+        || MoraEditing != running.MoraEditing;
 
     public JsonObject ToJson() => new()
     {
@@ -48,6 +61,7 @@ public sealed record VoicevoxSettings
         ["gpu_backend"] = GpuBackend,
         ["gpu_precision"] = GpuPrecision,
         ["cpu_v4_model"] = CpuV4Model,
+        ["mora_editing"] = MoraEditing,
     };
 
     /// <summary>
@@ -70,6 +84,7 @@ public sealed record VoicevoxSettings
             GpuBackend = Pick(json, "gpu_backend", baseline.GpuBackend, GpuBackends),
             GpuPrecision = Pick(json, "gpu_precision", baseline.GpuPrecision, GpuPrecisions),
             CpuV4Model = Pick(json, "cpu_v4_model", baseline.CpuV4Model, CpuV4Models),
+            MoraEditing = Pick(json, "mora_editing", baseline.MoraEditing, OnOff),
         };
     }
 }

@@ -78,8 +78,11 @@ internal static class VoicevoxText
             }
             if (phrase["pause_mora"] is JsonObject pauseMora) sb.Append(pauseMora["text"]?.GetValue<string>());
         }
-        return sb.ToString().Replace("\r", "").Replace("\n", " ").Trim();
+        return Normalize(sb.ToString());
     }
+
+    /// <summary>Text as it is synthesized: line breaks as spaces, trimmed.</summary>
+    public static string Normalize(string text) => text.Replace("\r", "").Replace("\n", " ").Trim();
 
     /// <summary>The AquesTalk-like "kana" field of an AudioQuery: read-only for the editor, here simply the text.</summary>
     public static string Kana(JsonArray phrases) => FromAccentPhrases(phrases);
