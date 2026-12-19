@@ -67,6 +67,7 @@ VOICEVOX のメニューには、エンジンが自分の項目を足す仕組�
 | CPU モードの v4 | MeanFlow 版（v4.1-Small-MF、速い）/ 通常版（v4.1-Small） | エンジンの再起動後 |
 | モーラ・音素の調整 | 使わない（既定）/ 使う（下記） | エンジンの再起動後 |
 | ソング（試験的） | 使わない（既定）/ 使う（下記） | エンジンの再起動後 |
+| VOICEVOX の歌い方（ソングを使うとき） | 使う（既定）/ 使わない、VOICEVOX ENGINE の URL（既定 `http://127.0.0.1:50021`、この PC のみ） | エンジンの再起動後 |
 
 - **CPU と GPU の切り替えは VOICEVOX の設定**です（「設定 → オプション → エンジン」のエンジンモード）。設定画面には今のモードを表示し、
   GPU モードで使う設定と CPU モードで使う設定を分けて持ちます。PC にない GPU の種類は選べません
@@ -168,6 +169,20 @@ Irodori-TTS は歌えないので、歌詞を読み上げた音声を楽譜に�
 - 歌詞は 1 音符に 1 モーラ（「きゃ」「ん」「っ」「ー」も 1 つ）です
 - 音素認識のモデルは「モーラ・音素の調整」と同じもの（約 120 MB）を使います。取得できないときは、ソングの API は 503 を返します
 
+### VOICEVOX の歌い方
+
+トラックの「歌い方」で、VOICEVOX ENGINE の歌い方（今は「波音リツ（VOICEVOX）」）も選べます。音素の長さ・音の高さ・音量を
+VOICEVOX の歌唱モデルが作り、声は Irodori-TTS の歌手のままです。しゃくりやオーバーシュートなど、音高の動きが歌らしくなり、
+子音の長さも歌に合わせたものになります（歌詞の聞き取りやすさは今の歌い方と同じで、文字誤り率 0.53）。
+
+- VOICEVOX のエディタは、歌い方の問い合わせを歌手と同じエンジンに送ります。そこでこのエンジンが VOICEVOX ENGINE の歌い方を
+  自分のスタイル（`singing_teacher`、歌い方専用）として出し、問い合わせを VOICEVOX ENGINE に取り次ぎます
+- VOICEVOX ENGINE（エディタと一緒に起動する `http://127.0.0.1:50021`）が動いている必要があります。動いていないときは、
+  前に見つけた歌い方を一覧に出し、問い合わせは 503 を返します。VOICEVOX のエンジンのポートを変えたときは、設定画面で URL を変えます
+- 音量は VOICEVOX の値の 0.07 を、このエンジンの 1（読み上げたままの大きさ）にします（低い音は小さく、高い音は大きく歌う強弱が残ります）
+- この歌い方では、歌詞を読み上げるのは最初の合成のときです（今の歌い方は楽譜を受け取ったとき）
+- アイコンはこのエンジンが作ったものです。キャラクターの利用規約は、VOICEVOX ENGINE から取り寄せて、歌い方の利用規約に載せます
+
 ## 音声ライブラリ（`.vvlib`）
 
 声のファイルをまとめた ZIP を、`POST /install_library/<UUID>` に送ると声フォルダに入り、`POST /uninstall_library/<UUID>` で外れます。
@@ -223,8 +238,8 @@ VOICEVOX のエディタが呼ぶ API のうち、トーク（読み上げ）に
 | `GET /_resources/<sha256>` | `/speaker_info?resource_format=url` の立ち絵・サンプル音声 |
 | `POST /connect_waves` | WAV をつなぐ |
 | `GET /setting`・`GET` / `POST /setting/values` | このエンジンの設定画面と、その値（上記。VOICEVOX ENGINE の `/setting` とは中身が違います） |
-| `GET /singers`・`/singer_info` | ソングを使うときは、すべての話者（スタイルは歌唱用、`type` は `sing`）。使わないときは空 |
-| `POST /sing_frame_audio_query`・`/sing_frame_f0`・`/sing_frame_volume`・`/frame_synthesis` | ソングを使うときの歌唱（上記）。使わないときは 404 |
+| `GET /singers`・`/singer_info` | ソングを使うときは、すべての話者（スタイルは歌唱用、`type` は `sing`）と、VOICEVOX の歌い方（`singing_teacher`）。使わないときは空 |
+| `POST /sing_frame_audio_query`・`/sing_frame_f0`・`/sing_frame_volume`・`/frame_synthesis` | ソングを使うときの歌唱（上記）。VOICEVOX の歌い方のスタイルは VOICEVOX ENGINE に取り次ぎます。使わないときは 404 |
 | `GET /presets`、`POST /validate_kana` | 対応していない機能。空の答えを返します |
 
 - **文の受け渡し**: Irodori-TTS は漢字かな交じりの文から直接音声を作り、アクセントやモーラを持ちません。そこで `audio_query` の

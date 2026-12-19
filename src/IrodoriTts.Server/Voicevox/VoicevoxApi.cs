@@ -36,6 +36,12 @@ public sealed class VoicevoxOptions
     /// </summary>
     public Task<IPhonemeRecognizer?>? Phonemes { get; init; }
 
+    /// <summary>
+    /// VOICEVOX ENGINE's singing teachers, offered as this engine's (settings song and song_teacher on; see
+    /// <see cref="VoicevoxTeachers"/>); null: none.
+    /// </summary>
+    public VoicevoxTeachers? Teachers { get; init; }
+
     /// <summary>What the sentences read as (see <see cref="VoicevoxReadings"/>; in memory only unless a file is given).</summary>
     public VoicevoxReadings Readings { get; init; } = new(null);
 
@@ -166,6 +172,7 @@ internal static class VoicevoxApi
             ? new VoicevoxMoraMode(phonemes, vv.Readings) : null;
         var moraMode = vv.Settings.Running.MoraEditingOn ? keeper : null;
         var songMode = vv.Settings.Running.SongOn ? keeper : null;
+        var teachers = songMode is null ? null : vv.Teachers;
         var manifest = new Lazy<JsonObject>(() => VoicevoxManifest.Build(vv.LicenseDir, settingsUrl, moraMode is not null, songMode is not null));
 
         MapSettings(app, o, vv, models);
@@ -237,17 +244,55 @@ internal static class VoicevoxApi
         });
 
         // Singing (setting song; manifest: sing): every speaker is a singer too, with a singing style per model. Off,
-        // an empty list keeps clients that ask anyway working.
-        app.MapGet("/singers", () => Results.Json(songMode is null ? new JsonArray()
-            : new JsonArray(Speakers().Select(s => (JsonNode)SpeakerJson(s, singer: true)).ToArray())));
+        // an empty list keeps clients that ask anyway working. After them, VOICEVOX ENGINE's singing teachers
+        // (setting song_teacher): teacher-only styles, which the editor offers as a track's 歌い方.
+        app.MapGet("/singers", async (HttpContext ctx) =>
+        {
+            if (songMode is null) return Results.Json(new JsonArray());
+            var list = Speakers().Select(s => (JsonNode)SpeakerJson(s, singer: true)).ToList();
+            if (teachers is not null)
+                foreach (var group in (await teachers.RefreshAsync(ctx.RequestAborted)).GroupBy(t => t.SpeakerUuid))
+                    list.Add(new JsonObject
+                    {
+                        ["name"] = $"{group.First().RemoteName}（VOICEVOX）",
+                        ["speaker_uuid"] = group.Key,
+                        ["styles"] = new JsonArray(group.Select(t => (JsonNode)new JsonObject
+                        {
+                            ["name"] = t.StyleName,
+                            ["id"] = t.Id,
+                            ["type"] = "singing_teacher",
+                        }).ToArray()),
+                        ["version"] = vv.EngineVersion,
+                        ["supported_features"] = new JsonObject { ["permitted_synthesis_morphing"] = "NOTHING" },
+                    });
+            return Results.Json(new JsonArray(list.ToArray()));
+        });
         app.MapGet("/singer_info", (HttpRequest r) =>
         {
             string uuid = r.Query["speaker_uuid"].ToString();
-            var speaker = songMode is null ? null : Speakers().FirstOrDefault(s => s.Uuid.Equals(uuid, StringComparison.OrdinalIgnoreCase));
-            if (speaker is null) return Detail(404, $"該当する歌手が見つかりません: {uuid}");
             string format = r.Query["resource_format"].ToString();
             if (format is not ("" or "base64" or "url")) return Detail(422, "resource_format は base64 か url を指定してください。");
-            return Results.Json(SpeakerInfoJson(speaker, format == "url" ? ResourceBase(r) : null, speaker.SingStyles));
+            var speaker = songMode is null ? null : Speakers().FirstOrDefault(s => s.Uuid.Equals(uuid, StringComparison.OrdinalIgnoreCase));
+            if (speaker is not null) return Results.Json(SpeakerInfoJson(speaker, format == "url" ? ResourceBase(r) : null, speaker.SingStyles));
+            if (teachers?.FindSpeaker(uuid) is { } teacher)
+            {
+                // A generated icon: the character's own pictures are VOICEVOX's, not this engine's to hand out.
+                var icon = PngImage.VoiceIcon((uint)VoicevoxCatalog.StableId(teacher.SpeakerUuid) * 2654435761u);
+                string picture = format == "url" ? ResourceBase(r) + resources.Add(icon, "image/png") : Convert.ToBase64String(icon);
+                return Results.Json(new JsonObject
+                {
+                    ["policy"] = teachers.Policy(teacher),
+                    ["portrait"] = picture,
+                    ["style_infos"] = new JsonArray(teachers.Known.Where(t => t.SpeakerUuid == teacher.SpeakerUuid).Select(t => (JsonNode)new JsonObject
+                    {
+                        ["id"] = t.Id,
+                        ["icon"] = picture,
+                        ["portrait"] = null,
+                        ["voice_samples"] = new JsonArray(),
+                    }).ToArray()),
+                });
+            }
+            return Detail(404, $"該当する歌手が見つかりません: {uuid}");
         });
         MapSong();
 
@@ -869,8 +914,26 @@ internal static class VoicevoxApi
                 return (speech, spans, null);
             }
 
+            // A VOICEVOX teacher's request, passed on: its volume on this engine's scale (1: as said), and its query at
+            // this engine's rate.
+            async Task<IResult> Taught(HttpContext ctx, VoicevoxTeacher teacher, string path)
+            {
+                var (status, json) = await teachers!.PostAsync(path, teacher, await Body(ctx.Request), ctx.RequestAborted);
+                if (status == 200)
+                {
+                    if (path == "/sing_frame_volume" && json is JsonArray volume) json = VoicevoxTeachers.Volume(volume);
+                    if (path == "/sing_frame_audio_query" && json is JsonObject query)
+                    {
+                        if (query["volume"] is JsonArray v) query["volume"] = VoicevoxTeachers.Volume(v);
+                        query["outputSamplingRate"] = SampleRate;
+                    }
+                }
+                return Results.Json(json, statusCode: status);
+            }
+
             app.MapPost("/sing_frame_audio_query", async (HttpContext ctx) =>
             {
+                if (StyleIdOf(ctx.Request) is int tid && teachers?.Find(tid) is { } teacher) return await Taught(ctx, teacher, "/sing_frame_audio_query");
                 if (songMode is null || StyleIdOf(ctx.Request) is not int id || FindSinger(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
                 List<SongNote> notes;
                 List<SongPhoneme> phonemes;
@@ -921,6 +984,7 @@ internal static class VoicevoxApi
             // The pitch or the volume for the query's phonemes as they are now (the editor moved them).
             async Task<IResult> Again(HttpContext ctx, bool pitch)
             {
+                if (StyleIdOf(ctx.Request) is int tid && teachers?.Find(tid) is { } teacher) return await Taught(ctx, teacher, pitch ? "/sing_frame_f0" : "/sing_frame_volume");
                 if (songMode is null || StyleIdOf(ctx.Request) is not int id || FindSinger(id) is null) return Detail(404, "該当するスタイルが見つかりません。");
                 try
                 {

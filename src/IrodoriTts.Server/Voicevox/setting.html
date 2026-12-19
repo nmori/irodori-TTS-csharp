@@ -26,6 +26,8 @@
   .choice:has(input:disabled) { opacity:.5; cursor:default; }
   .choice input { margin-top:5px; }
   .choice .sub { display:block; color:var(--muted); font-size:13px; }
+  .url { margin-top:8px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .url input { font:inherit; padding:4px 6px; min-width:260px; }
   dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; margin:8px 0 0; }
   dt { color:var(--muted); }
   dd { margin:0; word-break:break-all; }
@@ -113,12 +115,18 @@
       <label class="choice"><input type="radio" name="song" value="off"><span>使わない<span class="sub">ソングに Irodori-TTS の歌手は出ません</span></span></label>
       <label class="choice"><input type="radio" name="song" value="on"><span>使う<span class="sub">ソングに各キャラクターが歌手として出ます。初回に音素認識のモデル（約 120 MB）を取得します。長くのばす音や、話し声から離れた高さは、音が荒くなります</span></span></label>
     </fieldset>
+    <fieldset id="song_teacher">
+      <legend>VOICEVOX の歌い方</legend>
+      <label class="choice"><input type="radio" name="song_teacher" value="on"><span>使う<span class="sub">VOICEVOX ENGINE の歌い方（波音リツなど）を、トラックの「歌い方」で選べるようにします。音符の長さ・高さ・音量を VOICEVOX の歌唱モデルが作り、声は Irodori-TTS の歌手のものです。VOICEVOX を起動していないときは使えません</span></span></label>
+      <label class="choice"><input type="radio" name="song_teacher" value="off"><span>使わない<span class="sub">歌い方は Irodori-TTS の歌手だけです</span></span></label>
+      <div class="url"><label for="song_teacher_url">VOICEVOX ENGINE の URL</label><input id="song_teacher_url" type="text" spellcheck="false" placeholder="http://127.0.0.1:50021"><span class="hint">この PC の URL だけ。空にすると既定（http://127.0.0.1:50021）</span></div>
+    </fieldset>
   </section>
 
   <div id="saved"></div>
 </main>
 <script>
-const keys = ["quality", "gpu_backend", "gpu_precision", "cpu_v4_model", "mora_editing", "song"];
+const keys = ["quality", "gpu_backend", "gpu_precision", "cpu_v4_model", "mora_editing", "song", "song_teacher"];
 const $ = id => document.getElementById(id);
 const modeName = useGpu => useGpu ? "GPU モード" : "CPU モード";
 
@@ -126,6 +134,8 @@ function show(state) {
   for (const key of keys) {
     for (const input of document.querySelectorAll(`input[name=${key}]`)) input.checked = input.value === state.settings[key];
   }
+  // Not while it is being typed in (the page refreshes every few seconds).
+  if (document.activeElement !== $("song_teacher_url")) $("song_teacher_url").value = state.settings.song_teacher_url ?? "";
   $("mode").textContent = modeName(state.use_gpu);
   $("backend").textContent = state.backend ?? "—";
   $("version").textContent = state.version ?? "—";
@@ -166,23 +176,27 @@ async function load() {
   }
 }
 
+async function save(key, value) {
+  $("saved").textContent = "保存しています…";
+  try {
+    show(await call("POST", { [key]: value }));
+    $("saved").textContent = `保存しました（${new Date().toLocaleTimeString()}）`;
+  } catch (err) {
+    $("saved").textContent = "";
+    const p = document.createElement("span");
+    p.className = "error";
+    p.textContent = `保存できませんでした: ${err.message}`;
+    $("saved").append(p);
+    load();
+  }
+}
+
 for (const key of keys) {
-  $(key).addEventListener("change", async e => {
-    if (e.target.name !== key) return;
-    $("saved").textContent = "保存しています…";
-    try {
-      show(await call("POST", { [key]: e.target.value }));
-      $("saved").textContent = `保存しました（${new Date().toLocaleTimeString()}）`;
-    } catch (err) {
-      $("saved").textContent = "";
-      const p = document.createElement("span");
-      p.className = "error";
-      p.textContent = `保存できませんでした: ${err.message}`;
-      $("saved").append(p);
-      load();
-    }
+  $(key).addEventListener("change", e => {
+    if (e.target.name === key) save(key, e.target.value);
   });
 }
+$("song_teacher_url").addEventListener("change", e => save("song_teacher_url", e.target.value));
 
 load();
 // The engine's state changes while the model loads.

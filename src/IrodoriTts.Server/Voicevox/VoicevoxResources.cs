@@ -25,7 +25,8 @@ internal sealed class VoicevoxResources
 
     public (byte[] Bytes, string ContentType)? Get(string hash) => _files.TryGetValue(hash, out var f) ? f : null;
 
-    private string Add(byte[] bytes, string contentType)
+    /// <summary>Register a file; its hash.</summary>
+    public string Add(byte[] bytes, string contentType)
     {
         string hash = Convert.ToHexStringLower(SHA256.HashData(bytes));
         if (_files.TryAdd(hash, (bytes, contentType)))

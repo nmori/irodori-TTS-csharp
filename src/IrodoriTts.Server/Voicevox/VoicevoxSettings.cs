@@ -41,6 +41,29 @@ public sealed record VoicevoxSettings
 
     public bool SongOn => Song == "on";
 
+    /// <summary>
+    /// off / on: with song on, also offer the singing teachers of the VOICEVOX ENGINE at <see cref="SongTeacherUrl"/>
+    /// as singing styles (the editor's 歌い方): the score's lengths, pitch and volume come from VOICEVOX, the voice
+    /// from this engine (see <see cref="VoicevoxTeachers"/>).
+    /// </summary>
+    public string SongTeacher { get; init; } = "on";
+
+    public bool SongTeacherOn => SongOn && SongTeacher == "on";
+
+    /// <summary>The VOICEVOX ENGINE asked for the singing teachers (on this PC: see <see cref="IsLocalEngineUrl"/>).</summary>
+    public string SongTeacherUrl { get; init; } = DefaultSongTeacherUrl;
+
+    public const string DefaultSongTeacherUrl = "http://127.0.0.1:50021";
+
+    /// <summary>
+    /// Whether <paramref name="url"/> is an http URL of this PC (127.0.0.1, localhost or [::1], any port, no path):
+    /// the engine sends the scores there, so it may not point elsewhere.
+    /// </summary>
+    public static bool IsLocalEngineUrl(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Scheme == Uri.UriSchemeHttp && u.AbsolutePath == "/"
+        && string.IsNullOrEmpty(u.Query) && string.IsNullOrEmpty(u.Fragment) && string.IsNullOrEmpty(u.UserInfo)
+        && u.Host.ToLowerInvariant() is "127.0.0.1" or "localhost" or "[::1]";
+
     public static readonly string[] Qualities = ["fast", "standard", "quality"];
     public static readonly string[] GpuBackends = ["auto", "cuda", "webgpu"];
     public static readonly string[] GpuPrecisions = ["auto", "bf16", "fp32"];
@@ -61,7 +84,9 @@ public sealed record VoicevoxSettings
     public bool NeedsRestartFrom(VoicevoxSettings running) =>
         GpuBackend != running.GpuBackend || GpuPrecision != running.GpuPrecision || CpuV4Model != running.CpuV4Model
         // The editor reads the manifest (whether morae can be edited) when it starts the engine.
-        || MoraEditing != running.MoraEditing || Song != running.Song;
+        || MoraEditing != running.MoraEditing || Song != running.Song
+        // The editor lists the singing styles when it starts the engine.
+        || SongTeacher != running.SongTeacher || SongTeacherUrl != running.SongTeacherUrl;
 
     public JsonObject ToJson() => new()
     {
@@ -71,6 +96,8 @@ public sealed record VoicevoxSettings
         ["cpu_v4_model"] = CpuV4Model,
         ["mora_editing"] = MoraEditing,
         ["song"] = Song,
+        ["song_teacher"] = SongTeacher,
+        ["song_teacher_url"] = SongTeacherUrl,
     };
 
     /// <summary>
@@ -95,7 +122,17 @@ public sealed record VoicevoxSettings
             CpuV4Model = Pick(json, "cpu_v4_model", baseline.CpuV4Model, CpuV4Models),
             MoraEditing = Pick(json, "mora_editing", baseline.MoraEditing, OnOff),
             Song = Pick(json, "song", baseline.Song, OnOff),
+            SongTeacher = Pick(json, "song_teacher", baseline.SongTeacher, OnOff),
+            SongTeacherUrl = PickUrl(json, "song_teacher_url", baseline.SongTeacherUrl),
         };
+        static string PickUrl(JsonObject json, string key, string current)
+        {
+            if (!json.TryGetPropertyValue(key, out var node) || node is null) return current;
+            string? value = node is JsonValue v && v.TryGetValue<string>(out var s) ? s.Trim().TrimEnd('/') : null;
+            if (value is "") return DefaultSongTeacherUrl;
+            if (value is null || !IsLocalEngineUrl(value)) throw new ArgumentException($"{key} は、この PC の http の URL（http://127.0.0.1:50021 など）にしてください。");
+            return value;
+        }
     }
 }
 

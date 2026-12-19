@@ -63,9 +63,12 @@ internal static class VoicevoxCatalog
     }
 
     /// <summary>A name-based UUID (version 5 layout) for a voice id.</summary>
-    public static string SpeakerUuid(string voiceId)
+    public static string SpeakerUuid(string voiceId) => NameUuid("speaker/" + voiceId);
+
+    /// <summary>A name-based UUID (version 5 layout) of this engine for <paramref name="name"/>.</summary>
+    public static string NameUuid(string name)
     {
-        var hash = SHA1.HashData(Encoding.UTF8.GetBytes("irodori-tts-csharp/voicevox/speaker/" + voiceId));
+        var hash = SHA1.HashData(Encoding.UTF8.GetBytes("irodori-tts-csharp/voicevox/" + name));
         hash[6] = (byte)((hash[6] & 0x0F) | 0x50);
         hash[8] = (byte)((hash[8] & 0x3F) | 0x80);
         var hex = Convert.ToHexString(hash, 0, 16).ToLowerInvariant();

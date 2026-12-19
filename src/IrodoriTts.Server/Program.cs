@@ -32,6 +32,7 @@ IrodoriTts.Server.Voicevox.VoicevoxUserDict? voicevoxUserDict = null;
 Task<IrodoriTts.Text.Kanalizer?>? voicevoxKanalizer = null;
 Task<IrodoriTts.Audio.IPhonemeRecognizer?>? voicevoxPhonemes = null;
 IrodoriTts.Server.Voicevox.VoicevoxReadings? voicevoxReadings = null;
+IrodoriTts.Server.Voicevox.VoicevoxTeachers? voicevoxTeachers = null;
 List<string> voicevoxNotes = [];
 var discreteWebGpuOnce = new Lazy<bool>(HasDiscreteWebGpu);
 if (voicevox)
@@ -76,6 +77,9 @@ if (voicevox)
         voicevoxReadings = new(Path.Combine(VoicevoxDataDir(), "voicevox-readings.json"));
         if (voicevoxReadings.LoadError is string readingsError) Console.WriteLine($"[voicevox] {readingsError}");
     }
+    // VOICEVOX ENGINE's singing teachers as this engine's (the editor's 歌い方).
+    if (voicevoxSettings.Running.SongTeacherOn && IrodoriTts.Server.Voicevox.VoicevoxSettings.IsLocalEngineUrl(voicevoxSettings.Running.SongTeacherUrl))
+        voicevoxTeachers = new(voicevoxSettings.Running.SongTeacherUrl, Path.Combine(VoicevoxDataDir(), "voicevox-teachers.json"));
     bool useGpu = opts.ContainsKey("use_gpu");
     bool discreteWebGpu = useGpu && discreteWebGpuOnce.Value;
     voicevoxNotes = IrodoriTts.Server.Voicevox.VoicevoxStartup.Apply(opts, voicevoxSettings.Running, useGpu,
@@ -326,6 +330,7 @@ try
             Kanalizer = voicevoxKanalizer,
             Phonemes = voicevoxPhonemes,
             Readings = voicevoxReadings ?? new(null),
+            Teachers = voicevoxTeachers,
             UseGpu = opts.ContainsKey("use_gpu"),
             HasDiscreteWebGpu = () => discreteWebGpuOnce.Value,
             StartupNotes = voicevoxNotes,
