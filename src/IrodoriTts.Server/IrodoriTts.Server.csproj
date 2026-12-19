@@ -56,6 +56,8 @@
     <EmbeddedResource Include="..\..\for-voicevox\engine_manifest_assets\icon.png" LogicalName="voicevox/icon.png" />
     <EmbeddedResource Include="..\..\for-voicevox\engine_manifest_assets\terms_of_service.md" LogicalName="voicevox/terms_of_service.md" />
     <EmbeddedResource Include="..\..\for-voicevox\engine_manifest_assets\update_infos.json" LogicalName="voicevox/update_infos.json" />
+    <!-- The engine's settings page (GET /setting), linked from the manifest's URL and terms. -->
+    <EmbeddedResource Include="Voicevox\setting.html" LogicalName="voicevox/setting.html" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(TorchBackend)' == 'cpu'">

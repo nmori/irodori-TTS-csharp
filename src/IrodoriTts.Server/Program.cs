@@ -25,6 +25,68 @@ if (voicevox)
         opts["model-device"] = ["cpu"];
     }
 }
+// The engine's settings (its settings page, GET /setting): the quality applies to each synthesis, the rest to the
+// options the model loads with, here before it loads.
+IrodoriTts.Server.Voicevox.VoicevoxSettingsStore? voicevoxSettings = null;
+IrodoriTts.Server.Voicevox.VoicevoxUserDict? voicevoxUserDict = null;
+Task<IrodoriTts.Text.Kanalizer?>? voicevoxKanalizer = null;
+Task<IrodoriTts.Audio.IPhonemeRecognizer?>? voicevoxPhonemes = null;
+IrodoriTts.Server.Voicevox.VoicevoxReadings? voicevoxReadings = null;
+IrodoriTts.Server.Voicevox.VoicevoxTeachers? voicevoxTeachers = null;
+List<string> voicevoxNotes = [];
+var discreteWebGpuOnce = new Lazy<bool>(HasDiscreteWebGpu);
+if (voicevox)
+{
+    voicevoxSettings = new(Path.Combine(VoicevoxDataDir(), "voicevox-settings.json"));
+    if (voicevoxSettings.LoadError is string loadError) Console.WriteLine($"[voicevox] {loadError}");
+    voicevoxUserDict = new(Path.Combine(VoicevoxDataDir(), "voicevox-user-dict.json"));
+    if (voicevoxUserDict.LoadError is string dictError) Console.WriteLine($"[voicevox] {dictError}");
+    // English words → katakana (kanalizer, ~4 MB, fetched once): the model reads them far better that way.
+    voicevoxKanalizer = Task.Run<IrodoriTts.Text.Kanalizer?>(async () =>
+    {
+        try
+        {
+            string path = await IrodoriTts.IO.HuggingFaceHub.DownloadAsync(IrodoriTts.Text.Kanalizer.Repo, IrodoriTts.Text.Kanalizer.FileName,
+                IrodoriTts.Text.Kanalizer.Revision);
+            return new IrodoriTts.Text.Kanalizer(path);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[voicevox] English words are read as written: the katakana model could not be loaded ({ex.GetBaseException().Message})");
+            return null;
+        }
+    });
+    // Editing morae (setting mora_editing) and singing (song): the phoneme recognizer (~120 MB, fetched once), and
+    // what the sentences read as, kept next to the settings.
+    if (voicevoxSettings.Running.MoraEditingOn || voicevoxSettings.Running.SongOn)
+    {
+        voicevoxPhonemes = Task.Run<IrodoriTts.Audio.IPhonemeRecognizer?>(async () =>
+        {
+            try
+            {
+                var recognizer = await IrodoriTts.Onnx.PhonemeCtc.LoadAsync();
+                Console.WriteLine("[voicevox] the phoneme recognizer is ready (mora editing / song)");
+                return recognizer;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[voicevox] morae cannot be edited nor songs sung: the phoneme recognizer could not be loaded ({ex.GetBaseException().Message})");
+                return null;
+            }
+        });
+        voicevoxReadings = new(Path.Combine(VoicevoxDataDir(), "voicevox-readings.json"));
+        if (voicevoxReadings.LoadError is string readingsError) Console.WriteLine($"[voicevox] {readingsError}");
+    }
+    // VOICEVOX ENGINE's singing teachers as this engine's (the editor's 歌い方).
+    if (voicevoxSettings.Running.SongTeacherOn && IrodoriTts.Server.Voicevox.VoicevoxSettings.IsLocalEngineUrl(voicevoxSettings.Running.SongTeacherUrl))
+        voicevoxTeachers = new(voicevoxSettings.Running.SongTeacherUrl, Path.Combine(VoicevoxDataDir(), "voicevox-teachers.json"));
+    bool useGpu = opts.ContainsKey("use_gpu");
+    bool discreteWebGpu = useGpu && discreteWebGpuOnce.Value;
+    voicevoxNotes = IrodoriTts.Server.Voicevox.VoicevoxStartup.Apply(opts, voicevoxSettings.Running, useGpu,
+        LibTorchRuntime.HasNvidiaDriver, discreteWebGpu, Environment.GetEnvironmentVariable);
+    Console.WriteLine($"[voicevox] settings {voicevoxSettings.Running.ToJson().ToJsonString()} ({voicevoxSettings.FilePath})");
+    foreach (var note in voicevoxNotes) Console.WriteLine($"[voicevox] {note}");
+}
 string Opt(string key, string env, string fallback) =>
     Args.Str(opts, key) ?? Environment.GetEnvironmentVariable(env) ?? fallback;
 
@@ -263,9 +325,19 @@ try
         {
             EngineVersion = EngineVersion(),
             SupportedDevices = SupportedDevices,
+            Settings = voicevoxSettings!,
+            UserDict = voicevoxUserDict!,
+            Kanalizer = voicevoxKanalizer,
+            Phonemes = voicevoxPhonemes,
+            Readings = voicevoxReadings ?? new(null),
+            Teachers = voicevoxTeachers,
+            UseGpu = opts.ContainsKey("use_gpu"),
+            HasDiscreteWebGpu = () => discreteWebGpuOnce.Value,
+            StartupNotes = voicevoxNotes,
         } : null,
     }, served);
     app.Lifetime.ApplicationStopping.Register(stopping.Cancel);
+    app.Lifetime.ApplicationStopping.Register(() => voicevoxReadings?.Save());
     Console.WriteLine($"[server] Irodori-TTS C# server listening on http://{options.Host}:{options.Port} (model='{options.ModelName}', voices='{Path.GetFullPath(options.VoicesDir)}')");
     if (voicevox) Console.WriteLine($"[voicevox] VOICEVOX ENGINE compatible API on; the model loads in the background ({(opts.ContainsKey("use_gpu") ? "GPU" : "CPU")} mode)");
     bool warm = !opts.ContainsKey("no-warmup");
@@ -333,9 +405,7 @@ static bool PortIsFree(string host, int port)
 // Created on first start with the preset voices shipped in the package.
 static string VoicevoxVoicesDir()
 {
-    string root = Environment.GetEnvironmentVariable("IRODORI_TTS_CACHE") is { Length: > 0 } cache ? cache
-        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IrodoriTts");
-    string dir = Path.Combine(root, "voicevox-voices");
+    string dir = Path.Combine(VoicevoxDataDir(), "voicevox-voices");
     if (!Directory.Exists(dir))
     {
         Directory.CreateDirectory(dir);
@@ -348,6 +418,23 @@ static string VoicevoxVoicesDir()
     return dir;
 }
 
+// Where the VOICEVOX engine keeps its voices and settings: %IRODORI_TTS_CACHE%, else %LOCALAPPDATA%\IrodoriTts.
+static string VoicevoxDataDir() =>
+    Environment.GetEnvironmentVariable("IRODORI_TTS_CACHE") is { Length: > 0 } cache ? cache
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IrodoriTts");
+
+static bool HasDiscreteWebGpu()
+{
+    try
+    {
+        return IrodoriTts.Onnx.OnnxInferenceRuntime.HasDiscreteWebGpu();
+    }
+    catch (Exception)
+    {
+        return false;
+    }
+}
+
 static string EngineVersion()
 {
     var v = typeof(ServerApp).Assembly.GetName().Version ?? new Version(0, 0, 0);
@@ -358,14 +445,7 @@ static string EngineVersion()
 // GPU mode runs through ONNX Runtime + WebGPU (D3D12).
 static System.Text.Json.Nodes.JsonObject SupportedDevices()
 {
-    bool discrete = false;
-    try
-    {
-        discrete = IrodoriTts.Onnx.OnnxInferenceRuntime.HasDiscreteWebGpu();
-    }
-    catch (Exception)
-    {
-    }
+    bool discrete = HasDiscreteWebGpu();
     return new() { ["cpu"] = true, ["cuda"] = LibTorchRuntime.HasNvidiaDriver, ["dml"] = discrete && !LibTorchRuntime.HasNvidiaDriver };
 }
 

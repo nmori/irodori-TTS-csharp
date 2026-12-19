@@ -148,6 +148,13 @@ public sealed class TextToLatentRFDiT : nn.Module
         return (seq, mask);
     }
 
+    /// <summary>The speaker condition of a reference latent (B, S, latent_dim): its encoded patches after their mean.</summary>
+    public (Tensor State, Tensor Mask) EncodeSpeaker(Tensor refLatent, Tensor refMask)
+    {
+        var (latent, mask) = PatchSequenceWithMask(refLatent, refMask, Config.SpeakerPatchSize);
+        return PrependMaskedMeanToken(speaker_norm!.forward(speaker_encoder!.forward(latent, mask)), mask);
+    }
+
     private static (Tensor State, Tensor Mask) PrependMaskedMeanToken(Tensor state, Tensor mask)
     {
         var maskF = ModelOps.MaskF(mask, state.dtype);

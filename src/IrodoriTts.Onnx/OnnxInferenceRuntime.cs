@@ -459,7 +459,7 @@ public sealed class OnnxInferenceRuntime : IDisposable
         }
 
         bool isMeanFlow = cfg.IsMeanFlow;
-        int numSteps = req.NumSteps ?? (isMeanFlow ? 4 : 40);
+        int numSteps = (isMeanFlow ? req.MeanFlowNumSteps : null) ?? req.NumSteps ?? (isMeanFlow ? 4 : 40);
         int batch = req.NumCandidates;
         if (numSteps <= 0 || batch <= 0) throw new ArgumentException("num_steps and num_candidates must be > 0.");
         string text = TextNormalizer.Normalize(req.Text).Trim();
@@ -520,6 +520,18 @@ public sealed class OnnxInferenceRuntime : IDisposable
 
         var speaker = PrepareSpeaker(req, batch, messages);
         Stage("prepare_reference");
+        if (req.Morph is { } morph && speaker is { } own)
+        {
+            // The two speakers' conditions blended into one (see SpeakerMorphing).
+            int dim = (int)own.State.Shape[2], tokensA = (int)own.State.Shape[1];
+            var target = PrepareSpeaker(morph.TargetOf(req), 1, new List<string>())
+                ?? throw new ArgumentException("Morphing needs a reference for the second speaker.");
+            var (blended, tokens) = IrodoriTts.Model.SpeakerMorphing.Blend(own.State.Data[..(tokensA * dim)], own.Mask[..tokensA],
+                target.State.Data, target.Mask, dim, morph.Rate);
+            speaker = (new HostTensor(Repeat(blended, batch), new long[] { batch, tokens, dim }), Enumerable.Repeat(true, batch * tokens).ToArray());
+            messages.Add($"info: morphing the speaker {morph.Rate:F2} of the way to a second speaker.");
+            Stage("morph_speaker");
+        }
 
         // ---------------------------------------------------------------- duration
         int latentSteps;

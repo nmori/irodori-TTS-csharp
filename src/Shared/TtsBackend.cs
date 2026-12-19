@@ -166,12 +166,7 @@ internal sealed class TtsBackend(
             hfCheckpoint = "Aratako/Irodori-TTS-v4.1-Small-MF";
             log("[backend] no GPU: using the MeanFlow checkpoint (4 steps). Pass --hf-checkpoint to override.");
         }
-        string precision = option("model-precision") ?? DefaultPrecision(modelDevice);
-        if (precision.Equals("auto", StringComparison.OrdinalIgnoreCase))
-        {
-            precision = modelDevice.StartsWith("cuda", StringComparison.OrdinalIgnoreCase) ? "bf16" : DefaultPrecision(modelDevice);
-        }
-        precision = FitPrecisionToDevice(precision, modelDevice, log);
+        string precision = FitPrecisionToDevice(ModelPrecision(option("model-precision"), modelDevice), modelDevice, log);
         string codecPrecision = option("codec-precision") ?? DefaultPrecision(codecDevice);
         // A precision the device cannot run fails now, not after the model download.
         InferenceRuntime.ResolveDType(precision, TorchSharp.torch.device(modelDevice));
@@ -254,6 +249,17 @@ internal sealed class TtsBackend(
 
     internal static string DefaultPrecision(string device, bool cpuInt8Supported) =>
         device.StartsWith("cuda", StringComparison.OrdinalIgnoreCase) || !cpuInt8Supported ? "fp32" : "int8";
+
+    /// <summary>
+    /// The model's precision for <paramref name="given"/> (--model-precision; null: none, the default): auto is bf16
+    /// on CUDA and the default elsewhere.
+    /// </summary>
+    internal static string ModelPrecision(string? given, string modelDevice)
+    {
+        string precision = given ?? DefaultPrecision(modelDevice);
+        if (!precision.Equals("auto", StringComparison.OrdinalIgnoreCase)) return precision;
+        return modelDevice.StartsWith("cuda", StringComparison.OrdinalIgnoreCase) ? "bf16" : DefaultPrecision(modelDevice);
+    }
 
     /// <summary>
     /// tf32 / bf16 run only on CUDA, int8 only on the CPU. A launcher that asks for one as a speed preference (a

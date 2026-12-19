@@ -14,7 +14,8 @@ internal static class VoicevoxText
     /// <summary>Characters that end an accent phrase; they become its pause mora.</summary>
     private const string PauseChars = "、。，,．.！!？?…‥\n\r";
 
-    public const double MoraSeconds = 0.12;
+    /// <summary>The placeholder length and pitch of each mora (a character): the model has no morae.</summary>
+    public const double MoraSeconds = 0.12, MoraPitch = 5.8;
     public const double PauseSeconds = 0.3;
 
     /// <summary>The accent phrases for <paramref name="text"/> (AquesTalk-like kana when <paramref name="isKana"/>).</summary>
@@ -78,8 +79,11 @@ internal static class VoicevoxText
             }
             if (phrase["pause_mora"] is JsonObject pauseMora) sb.Append(pauseMora["text"]?.GetValue<string>());
         }
-        return sb.ToString().Replace("\r", "").Replace("\n", " ").Trim();
+        return Normalize(sb.ToString());
     }
+
+    /// <summary>Text as it is synthesized: line breaks as spaces, trimmed.</summary>
+    public static string Normalize(string text) => text.Replace("\r", "").Replace("\n", " ").Trim();
 
     /// <summary>The AquesTalk-like "kana" field of an AudioQuery: read-only for the editor, here simply the text.</summary>
     public static string Kana(JsonArray phrases) => FromAccentPhrases(phrases);
@@ -91,7 +95,7 @@ internal static class VoicevoxText
         ["consonant_length"] = null,
         ["vowel"] = "a",
         ["vowel_length"] = MoraSeconds,
-        ["pitch"] = 5.8,
+        ["pitch"] = MoraPitch,
     };
 
     private static JsonObject PauseMora(string text) => new()

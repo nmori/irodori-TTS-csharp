@@ -3,7 +3,7 @@
     "name": "Irodori-TTS",
     "brand_name": "Irodori-TTS",
     "uuid": "955137e4-328e-43b3-b97d-86a1692f25d6",
-    "version": "0.3.1",
+    "version": "0.4.1",
     "url": "https://github.com/nmori/irodori-TTS-csharp",
     "command": "irodori-tts-server.exe --voicevox",
     "port": 50121,
@@ -31,12 +31,12 @@
         },
         "adjust_pitch_scale": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "全体の音高の調整"
         },
         "adjust_intonation_scale": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "全体の抑揚の調整"
         },
         "adjust_volume_scale": {
@@ -46,17 +46,17 @@
         },
         "adjust_pause_length": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "句読点などの無音時間の調整"
         },
         "interrogative_upspeak": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "疑問文の自動調整"
         },
         "synthesis_morphing": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "2種類のスタイルでモーフィングした音声を合成"
         },
         "sing": {
@@ -66,22 +66,22 @@
         },
         "manage_library": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "音声ライブラリのインストール・アンインストール"
         },
         "return_resource_url": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "キャラクター情報のリソースをURLで返送"
         },
         "apply_katakana_english": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "未知の英単語をカタカナ読みに変換"
         },
         "streaming_synthesis": {
             "type": "bool",
-            "value": false,
+            "value": true,
             "name": "ストリーミング音声合成"
         }
     }

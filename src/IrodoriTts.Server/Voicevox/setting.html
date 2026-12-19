@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Irodori-TTS エンジンの設定</title>
+<style>
+  :root { --bg:#f6f6f4; --card:#fff; --fg:#222; --muted:#6b6b6b; --line:#e2e2de; --accent:#3b6ea8; --warn-bg:#fff6df; --warn-line:#e7c66b; --danger:#b23b3b; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#1b1c1e; --card:#25272a; --fg:#e8e8e6; --muted:#a0a0a0; --line:#3a3c40; --accent:#7fa8db; --warn-bg:#3a3220; --warn-line:#8a7232; --danger:#e07a7a; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.6 "Yu Gothic UI","Meiryo",system-ui,sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  h2 { font-size:17px; margin:0 0 4px; }
+  .lead, .hint { color:var(--muted); }
+  .hint { font-size:13px; margin:4px 0 0; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:18px; margin-top:18px; }
+  section.off { opacity:.6; }
+  .tag { display:inline-block; font-size:12px; padding:0 8px; border-radius:999px; border:1px solid var(--line); color:var(--muted); margin-left:6px; vertical-align:2px; }
+  fieldset { border:0; margin:12px 0 0; padding:0; }
+  legend { font-weight:600; padding:0; margin-bottom:6px; }
+  .choice { display:flex; gap:10px; align-items:flex-start; padding:8px 10px; border:1px solid var(--line); border-radius:8px; margin-top:6px; cursor:pointer; }
+  .choice:has(input:checked) { border-color:var(--accent); }
+  .choice:has(input:disabled) { opacity:.5; cursor:default; }
+  .choice input { margin-top:5px; }
+  .choice .sub { display:block; color:var(--muted); font-size:13px; }
+  .url { margin-top:8px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .url input { font:inherit; padding:4px 6px; min-width:260px; }
+  dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; margin:8px 0 0; }
+  dt { color:var(--muted); }
+  dd { margin:0; word-break:break-all; }
+  .banner { border:1px solid var(--warn-line); background:var(--warn-bg); border-radius:8px; padding:10px 12px; margin-top:12px; }
+  .banner[hidden] { display:none; }
+  .error { color:var(--danger); }
+  #saved { font-size:13px; color:var(--muted); min-height:1.6em; margin-top:10px; }
+  code { font-size:13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Irodori-TTS エンジンの設定</h1>
+  <p class="lead">VOICEVOX で使う Irodori-TTS エンジンの設定です。変えるとすぐに保存します。</p>
+  <div id="restart" class="banner" hidden>
+    <strong>エンジンの再起動が必要な変更があります。</strong>
+    VOICEVOX の「エンジン」メニューの「再起動」（エンジンが複数あるときは「Irodori-TTS → 再起動」）で反映されます。
+  </div>
+  <div id="problems" class="banner" hidden></div>
+  <form id="key-box" class="banner" hidden>
+    <label for="key">エンジンが API キー（<code>--api-key</code>）付きで起動しています。設定を読み書きするには、そのキーを入れてください（このタブを閉じるまで覚えます）。</label>
+    <div class="url"><input id="key" type="password" autocomplete="off" spellcheck="false"><button type="submit">使う</button></div>
+  </form>
+
+  <section>
+    <h2>今の状態</h2>
+    <dl>
+      <dt>VOICEVOX のエンジンモード</dt><dd id="mode">…</dd>
+      <dt>合成に使っているもの</dt><dd id="backend">…</dd>
+      <dt>エンジンの版</dt><dd id="version">…</dd>
+      <dt>設定ファイル</dt><dd id="file">…</dd>
+    </dl>
+    <p class="hint">CPU と GPU の切り替えは VOICEVOX 側の設定です。「設定 → オプション → エンジン」で Irodori-TTS を選び、「エンジンモード」を切り替えてください（VOICEVOX がエンジンを再起動します）。</p>
+  </section>
+
+  <section>
+    <h2>音の品質 <span class="tag">すぐに反映</span></h2>
+    <p class="hint">1 回の合成で、モデルを何回動かすか（ステップ数）です。多いほど丁寧に作りますが、時間がかかります。</p>
+    <fieldset id="quality">
+      <legend class="hint" style="font-weight:400">ステップ数は「通常のモデル（NVIDIA の GPU での v4、v5）／ MeanFlow 版（CPU と WebGPU での v4、v5 高速）」の順</legend>
+      <label class="choice"><input type="radio" name="quality" value="fast"><span>速さ優先<span class="sub">20 ／ 2 ステップ。待ち時間を短くしたいとき</span></span></label>
+      <label class="choice"><input type="radio" name="quality" value="standard"><span>標準<span class="sub">40 ／ 4 ステップ（モデルの既定）</span></span></label>
+      <label class="choice"><input type="radio" name="quality" value="quality"><span>品質優先<span class="sub">64 ／ 8 ステップ。時間がかかってもよいとき</span></span></label>
+    </fieldset>
+  </section>
+
+  <section id="gpu-section">
+    <h2>GPU モードの設定 <span class="tag">再起動で反映</span></h2>
+    <p class="hint" id="gpu-off-hint" hidden>今は CPU モードです。この設定は GPU モードのときに使います。</p>
+    <fieldset id="gpu_backend">
+      <legend>GPU の種類</legend>
+      <label class="choice"><input type="radio" name="gpu_backend" value="auto"><span>自動<span class="sub">NVIDIA の GPU なら CUDA、AMD / Intel Arc などの単体 GPU なら WebGPU</span></span></label>
+      <label class="choice"><input type="radio" name="gpu_backend" value="cuda"><span>NVIDIA（CUDA）<span class="sub">初回に CUDA 版の LibTorch（約 2.7 GB）を取得します。v4・v5 とも GPU で動きます</span></span></label>
+      <label class="choice"><input type="radio" name="gpu_backend" value="webgpu"><span>WebGPU（ONNX 版のモデル）<span class="sub">初回に ONNX 版のモデル（約 3 GB）を取得します。GPU で動くのは v4 だけです（v5 は TorchSharp で動きます）</span></span></label>
+    </fieldset>
+    <fieldset id="gpu_precision">
+      <legend>計算の精度（NVIDIA / CUDA のときだけ）</legend>
+      <label class="choice"><input type="radio" name="gpu_precision" value="auto"><span>自動<span class="sub">bf16</span></span></label>
+      <label class="choice"><input type="radio" name="gpu_precision" value="bf16"><span>bf16<span class="sub">速く、GPU のメモリが少なくて済みます</span></span></label>
+      <label class="choice"><input type="radio" name="gpu_precision" value="fp32"><span>fp32<span class="sub">いちばん正確ですが、遅く、メモリを多く使います</span></span></label>
+    </fieldset>
+  </section>
+
+  <section id="cpu-section">
+    <h2>CPU モードの設定 <span class="tag">再起動で反映</span></h2>
+    <p class="hint" id="cpu-off-hint" hidden>今は GPU モードです。この設定は CPU モードのときに使います。</p>
+    <fieldset id="cpu_v4_model">
+      <legend>v4 のモデル</legend>
+      <label class="choice"><input type="radio" name="cpu_v4_model" value="meanflow"><span>MeanFlow 版（v4.1-Small-MF）<span class="sub">速い。CPU のおすすめ</span></span></label>
+      <label class="choice"><input type="radio" name="cpu_v4_model" value="standard"><span>通常版（v4.1-Small）<span class="sub">ステップ数が 10 倍ほどになり、CPU ではかなり遅くなります。初回はモデル（約 3 GB）を取得します</span></span></label>
+    </fieldset>
+  </section>
+
+  <section>
+    <h2>モーラ・音素の調整 <span class="tag">再起動で反映</span></h2>
+    <p class="hint">エディタで、モーラごとの音の高さと、子音・母音・句読点の長さを調整できるようにします。Irodori-TTS はモーラを持たないので、文を入れた時点で一度合成し、その音声から読み（モーラ）と長さ・高さを読み取ります。調整した分だけ、その音声を加工して鳴らします。</p>
+    <fieldset id="mora_editing">
+      <legend>モーラ・音素の調整</legend>
+      <label class="choice"><input type="radio" name="mora_editing" value="off"><span>使わない<span class="sub">再生のときに合成します（今までどおり）</span></span></label>
+      <label class="choice"><input type="radio" name="mora_editing" value="on"><span>使う<span class="sub">文を入れるたびに合成が走ります（CPU の v5 では 1 文に十数秒）。初回に音素認識のモデル（約 120 MB）を取得します。アクセントの型の変更は、音の高さの加工で近づけるだけです。読みの認識を間違えることもあります</span></span></label>
+    </fieldset>
+  </section>
+
+  <section>
+    <h2>ソング（試験的） <span class="tag">再起動で反映</span></h2>
+    <p class="hint">エディタのソングで歌わせます。Irodori-TTS は歌えないので、歌詞を一度読み上げて、その音声を音符の長さと高さに合わせて加工します（読み上げた声を歌に直すので、本物の歌声にはなりません）。</p>
+    <fieldset id="song">
+      <legend>ソング</legend>
+      <label class="choice"><input type="radio" name="song" value="off"><span>使わない<span class="sub">ソングに Irodori-TTS の歌手は出ません</span></span></label>
+      <label class="choice"><input type="radio" name="song" value="on"><span>使う<span class="sub">ソングに各キャラクターが歌手として出ます。初回に音素認識のモデル（約 120 MB）を取得します。長くのばす音や、話し声から離れた高さは、音が荒くなります</span></span></label>
+    </fieldset>
+    <fieldset id="song_teacher">
+      <legend>VOICEVOX の歌い方</legend>
+      <label class="choice"><input type="radio" name="song_teacher" value="on"><span>使う<span class="sub">VOICEVOX ENGINE の歌い方（波音リツなど）を、トラックの「歌い方」で選べるようにします。音符の長さ・高さ・音量を VOICEVOX の歌唱モデルが作り、声は Irodori-TTS の歌手のものです。VOICEVOX を起動していないときは使えません</span></span></label>
+      <label class="choice"><input type="radio" name="song_teacher" value="off"><span>使わない<span class="sub">歌い方は Irodori-TTS の歌手だけです</span></span></label>
+      <div class="url"><label for="song_teacher_url">VOICEVOX ENGINE の URL</label><input id="song_teacher_url" type="text" spellcheck="false" placeholder="http://127.0.0.1:50021"><span class="hint">この PC の URL だけ。空にすると既定（http://127.0.0.1:50021）</span></div>
+    </fieldset>
+  </section>
+
+  <div id="saved"></div>
+</main>
+<script>
+const keys = ["quality", "gpu_backend", "gpu_precision", "cpu_v4_model", "mora_editing", "song", "song_teacher"];
+const $ = id => document.getElementById(id);
+const modeName = useGpu => useGpu ? "GPU モード" : "CPU モード";
+
+function show(state) {
+  for (const key of keys) {
+    for (const input of document.querySelectorAll(`input[name=${key}]`)) input.checked = input.value === state.settings[key];
+  }
+  // Not while it is being typed in (the page refreshes every few seconds).
+  if (document.activeElement !== $("song_teacher_url")) $("song_teacher_url").value = state.settings.song_teacher_url ?? "";
+  $("mode").textContent = modeName(state.use_gpu);
+  $("backend").textContent = state.backend ?? "—";
+  $("version").textContent = state.version ?? "—";
+  $("file").textContent = state.settings_file ?? "（保存しません）";
+  $("restart").hidden = !state.needs_restart;
+  const problems = [state.load_error, ...(state.notes ?? [])].filter(Boolean);
+  $("problems").hidden = problems.length === 0;
+  $("problems").textContent = problems.join(" ");
+  // What this PC can use (GET /supported_devices: cuda = NVIDIA driver; WebGPU = a discrete GPU).
+  document.querySelector("input[name=gpu_backend][value=cuda]").disabled = !state.devices?.cuda && state.settings.gpu_backend !== "cuda";
+  document.querySelector("input[name=gpu_backend][value=webgpu]").disabled = !state.webgpu && state.settings.gpu_backend !== "webgpu";
+  $("gpu-section").classList.toggle("off", !state.use_gpu);
+  $("gpu-off-hint").hidden = state.use_gpu;
+  $("cpu-section").classList.toggle("off", state.use_gpu);
+  $("cpu-off-hint").hidden = !state.use_gpu;
+}
+
+// With --api-key the values need the key (Authorization: Bearer), kept for this tab only.
+const keyItem = "irodori-api-key";
+
+async function call(method, body) {
+  const headers = body ? { "Content-Type": "application/json" } : {};
+  const key = sessionStorage.getItem(keyItem);
+  if (key) headers.Authorization = `Bearer ${key}`;
+  const r = await fetch("/setting/values", {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const json = await r.json().catch(() => ({}));
+  $("key-box").hidden = r.status !== 401;
+  if (!r.ok) throw new Error(json.detail ?? json.error?.message ?? `HTTP ${r.status}`);
+  return json;
+}
+
+async function load() {
+  try {
+    show(await call("GET"));
+  } catch (e) {
+    $("saved").innerHTML = "";
+    const p = document.createElement("span");
+    p.className = "error";
+    p.textContent = $("key-box").hidden
+      ? `エンジンから設定を読めませんでした（${e.message}）。VOICEVOX でエンジンが動いているか確かめてください。`
+      : `エンジンから設定を読めませんでした（${e.message}）。API キーを入れてください。`;
+    $("saved").append(p);
+  }
+}
+
+$("key-box").addEventListener("submit", e => {
+  e.preventDefault();
+  sessionStorage.setItem(keyItem, $("key").value.trim());
+  $("key").value = "";
+  $("saved").textContent = "";
+  load();
+});
+
+async function save(key, value) {
+  $("saved").textContent = "保存しています…";
+  try {
+    show(await call("POST", { [key]: value }));
+    $("saved").textContent = `保存しました（${new Date().toLocaleTimeString()}）`;
+  } catch (err) {
+    $("saved").textContent = "";
+    const p = document.createElement("span");
+    p.className = "error";
+    p.textContent = `保存できませんでした: ${err.message}`;
+    $("saved").append(p);
+    load();
+  }
+}
+
+for (const key of keys) {
+  $(key).addEventListener("change", e => {
+    if (e.target.name === key) save(key, e.target.value);
+  });
+}
+$("song_teacher_url").addEventListener("change", e => save("song_teacher_url", e.target.value));
+
+load();
+// The engine's state changes while the model loads.
+setInterval(() => { if (document.visibilityState === "visible") call("GET").then(show).catch(() => {}); }, 5000);
+</script>
+</body>
+</html>

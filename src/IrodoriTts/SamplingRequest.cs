@@ -64,6 +64,12 @@ public sealed class SamplingRequest
     public bool NoRef { get; set; }
 
     /// <summary>
+    /// Morph the request's speaker toward a second one (VOICEVOX's synthesis_morphing): the two speakers' encoded
+    /// conditions are blended (see <see cref="SpeakerMorph"/>). Needs a speaker reference on both sides.
+    /// </summary>
+    public SpeakerMorph? Morph { get; set; }
+
+    /// <summary>
     /// PEFT LoRA adapter directory (from Irodori-TTS LoRA training) applied to this request without merging;
     /// null / "none" / "base" uses the base model. TorchSharp runtime only.
     /// </summary>
@@ -85,6 +91,11 @@ public sealed class SamplingRequest
     public int? MaxCaptionLen { get; set; }
     /// <summary>null = 40 for RF checkpoints, 4 for MeanFlow checkpoints.</summary>
     public int? NumSteps { get; set; }
+    /// <summary>
+    /// Steps for a MeanFlow checkpoint, used there instead of <see cref="NumSteps"/> when set: a caller that does not
+    /// know which kind of checkpoint will serve the request can give both (null = <see cref="NumSteps"/>).
+    /// </summary>
+    public int? MeanFlowNumSteps { get; set; }
     public double CfgScaleText { get; set; } = 3.0;
     public double CfgScaleCaption { get; set; } = 3.0;
     public double CfgScaleSpeaker { get; set; } = 5.0;
@@ -109,6 +120,26 @@ public sealed class SamplingRequest
     public int TailWindowSize { get; set; } = 20;
     public double TailStdThreshold { get; set; } = 0.05;
     public double TailMeanThreshold { get; set; } = 0.1;
+}
+
+/// <summary>
+/// The second speaker of a morph and how far to go toward it: 0 is the request's own speaker, 1 this one. Its
+/// reference is given as for a request (exactly one of the three).
+/// </summary>
+public sealed record SpeakerMorph(double Rate, IList<string>? RefWavs = null, IList<string>? RefLatents = null, string? RefEmbed = null)
+{
+    /// <summary>A copy of <paramref name="request"/> whose speaker is this one (and that does not morph).</summary>
+    public SamplingRequest TargetOf(SamplingRequest request)
+    {
+        var target = request.Clone();
+        target.RefWavs = RefWavs;
+        target.RefLatents = RefLatents;
+        target.RefEmbed = RefEmbed;
+        target.RefAudio = null;
+        target.NoRef = false;
+        target.Morph = null;
+        return target;
+    }
 }
 
 /// <summary>Synthesis output.</summary>
