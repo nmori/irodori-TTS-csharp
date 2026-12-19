@@ -259,8 +259,9 @@ internal static class VoicevoxStartup
                 break;
         }
         // Only for TorchSharp on CUDA: with no NVIDIA GPU, or with WebGPU (ONNX), the model is not on CUDA and keeps
-        // its own precision.
-        bool onCuda = hasNvidia && !deviceByHand && s.GpuBackend is "auto" or "cuda";
+        // its own precision. A WebGPU setting that fell back to the automatic choice (no discrete GPU for it) is on
+        // CUDA too.
+        bool onCuda = hasNvidia && !deviceByHand && !opts.ContainsKey("onnx-device");
         if (Args.EngineOption(opts, "model-precision", env) is not null)
         {
             if (s.GpuPrecision != "auto") notes.Add("計算の精度は、起動オプションで指定されているため、設定を使いませんでした。");

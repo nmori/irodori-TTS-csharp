@@ -101,6 +101,11 @@ public static class WavFile
             throw new InvalidDataException("WAV file is missing fmt or data chunk.");
         }
 
+        // Checked before the sample size divides anything: a header claiming 0 (or under 8) bits would divide by zero.
+        if ((format, bitsPerSample) is not ((1, 8) or (1, 16) or (1, 24) or (1, 32) or (3, 32) or (3, 64)))
+        {
+            throw new NotSupportedException($"Unsupported WAV format={format} bits={bitsPerSample}.");
+        }
         int bytesPerSample = bitsPerSample / 8;
         int frames = data.Length / (bytesPerSample * channels);
         var samples = new float[channels][];

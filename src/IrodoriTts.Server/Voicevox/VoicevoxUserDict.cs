@@ -186,8 +186,16 @@ public sealed class VoicevoxUserDict
     }
 
     /// <summary>The text with the dictionary's surfaces replaced by their pronunciations.</summary>
-    public string Apply(string text)
+    public string Apply(string text) => Apply(text, int.MaxValue)!;
+
+    /// <summary>
+    /// The text with the dictionary's surfaces replaced by their pronunciations, or null when the readings make it
+    /// longer than <paramref name="maxLength"/> (and than the text itself): a word with a long pronunciation would
+    /// otherwise multiply the text, stopped here before anything is built from it.
+    /// </summary>
+    public string? Apply(string text, int maxLength)
     {
+        int bound = Math.Max(maxLength, text.Length);
         List<(string Surface, string Pronunciation, int Priority)> entries;
         lock (_gate)
         {
@@ -210,9 +218,11 @@ public sealed class VoicevoxUserDict
             }
             else
             {
+                if (sb.Length + match.Pronunciation.Length > bound) return null;
                 sb.Append(match.Pronunciation);
                 i += match.Surface.Length;
             }
+            if (sb.Length > bound) return null;
         }
         return sb.ToString();
     }

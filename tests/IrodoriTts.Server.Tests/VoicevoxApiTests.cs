@@ -305,6 +305,20 @@ public class VoicevoxApiTests
         Assert.Equal(HttpStatusCode.OK, r.StatusCode);
     }
 
+    [Theory]
+    [InlineData(0)]    // no sample size
+    [InlineData(12)]   // one the reader does not decode
+    public async Task ConnectWaves_RefusesAWavOfAnUnsupportedSampleSize(int bits)
+    {
+        await using var s = await Start();
+        using var m = new MemoryStream();
+        WavFile.WritePcm16(m, [new float[100]], 24000);
+        string wav = Convert.ToBase64String(WithBitsPerSample(m.ToArray(), bits));
+        var r = await s.PostJsonAsync("/connect_waves", new JsonArray(wav).ToJsonString());
+        Assert.Equal((HttpStatusCode)422, r.StatusCode);
+        Assert.Contains("WAV", (string?)JsonNode.Parse(await r.Content.ReadAsStringAsync())!["detail"]);
+    }
+
     [Fact]
     public async Task ConnectWaves_JoinsThem()
     {
@@ -434,6 +448,35 @@ public class VoicevoxApiTests
         Assert.Equal("テストー", (string?)JsonNode.Parse(await s.Client.GetStringAsync("/user_dict"))![id]!["pronunciation"]);
 
         Assert.Equal((HttpStatusCode)422, (await s.PostJsonAsync("/import_user_dict?override=true", new JsonObject { ["not-a-uuid"] = Word("テスト") }.ToJsonString())).StatusCode);
+    }
+
+    [Fact]
+    public async Task UserDict_ReadingsThatMakeTheTextTooLongToSynthesize_Are422()
+    {
+        await using var s = await Start();
+        int style = await StyleId(s, "alice", "v4");
+        string pronunciation = new('ア', 4000);
+        var word = new JsonObject
+        {
+            ["surface"] = "ａ", ["priority"] = 5, ["context_id"] = 1348, ["part_of_speech"] = "名詞",
+            ["part_of_speech_detail_1"] = "固有名詞", ["part_of_speech_detail_2"] = "一般", ["part_of_speech_detail_3"] = "*",
+            ["inflectional_type"] = "*", ["inflectional_form"] = "*", ["stem"] = "*", ["yomi"] = pronunciation,
+            ["pronunciation"] = pronunciation, ["accent_type"] = 0, ["accent_associative_rule"] = "*",
+        };
+        var r = await s.PostJsonAsync("/import_user_dict?override=true", new JsonObject { [Guid.NewGuid().ToString()] = word }.ToJsonString());
+        Assert.Equal(HttpStatusCode.NoContent, r.StatusCode);
+
+        // One reading fits the synthesis limit; two do not, and the answer comes before any accent phrase is made.
+        Assert.Equal(pronunciation, VoicevoxText.FromAccentPhrases((await AudioQuery(s, "a", style))["accent_phrases"]));
+        foreach (var path in new[] { "/audio_query", "/accent_phrases" })
+        {
+            r = await s.Client.PostAsync($"{path}?text={new string('a', 2000)}&speaker={style}", null);
+            Assert.Equal((HttpStatusCode)422, r.StatusCode);
+            Assert.Contains(ServerApp.MaxInputChars.ToString(), (string?)JsonNode.Parse(await r.Content.ReadAsStringAsync())!["detail"]);
+        }
+        // Text without the word is not limited here (the synthesis checks its length).
+        r = await s.Client.PostAsync($"/audio_query?text={new string('b', ServerApp.MaxInputChars + 1)}&speaker={style}", null);
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
     }
 
     [Fact]
@@ -856,6 +899,14 @@ public class VoicevoxApiTests
         return bytes;
     }
 
+    /// <summary>A copy of a 16-bit PCM WAV (44-byte header) whose fmt chunk claims another sample size.</summary>
+    private static byte[] WithBitsPerSample(byte[] wav, int bits)
+    {
+        wav = (byte[])wav.Clone();
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(wav.AsSpan(34), (ushort)bits);
+        return wav;
+    }
+
     private static Task<HttpResponseMessage> Install(TestServer s, byte[] vvlib, string uuid = LibraryUuid) =>
         s.Client.PostAsync($"/install_library/{uuid}", new ByteArrayContent(vvlib));
 
@@ -916,6 +967,7 @@ public class VoicevoxApiTests
         await Rejected(Vvlib(new Dictionary<string, byte[]> { ["carol.exe"] = wav, ["dave.wav"] = wav }));
         await Rejected(Vvlib(new Dictionary<string, byte[]> { ["carol.png"] = wav }));                      // no voice
         await Rejected(Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = "RIFF"u8.ToArray() }));        // not a WAV
+        await Rejected(Vvlib(new Dictionary<string, byte[]> { ["carol.wav"] = WithBitsPerSample(wav, 0) })); // no sample size
         await Rejected(Vvlib(new Dictionary<string, byte[]> { ["alice.wav"] = wav }));                       // the folder's own voice
         await Rejected(Vvlib(new Dictionary<string, byte[]> { ["alice.speaker.safetensors"] = wav }));       // ... in another form
         Assert.Equal(before, Directory.GetFiles(s.VoicesDir).Order().ToList());

@@ -327,21 +327,26 @@ internal static class VoicevoxApi
         // The text as the model should read it: the user dictionary's readings, then (enable_katakana_english,
         // VOICEVOX ENGINE's default: on) English words in katakana, which the model reads far more reliably than
         // the letters. The model loads at start-up; a query that comes before it is ready waits a little for it.
-        async Task<string> Reading(HttpRequest r, string text)
+        // The readings may not lengthen the text past what synthesis takes: that is refused (422) here, before any
+        // accent phrase is built from it.
+        async Task<(string Text, IResult? Error)> Reading(HttpRequest r, string text)
         {
-            text = vv.UserDict.Apply(text);
+            if (vv.UserDict.Apply(text, ServerApp.MaxInputChars) is not { } read)
+                return ("", Detail(422, $"ユーザー辞書の読みに置き換えると、文章が {ServerApp.MaxInputChars} 文字を超えます。"));
+            text = read;
             bool english = !r.Query["enable_katakana_english"].ToString().Equals("false", StringComparison.OrdinalIgnoreCase);
             if (!english || vv.Kanalizer is not { } loading || !text.Any(c => c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= 'Ａ' and <= 'Ｚ' or >= 'ａ' and <= 'ｚ'))
-                return text;
+                return (text, null);
             await Task.WhenAny(loading, Task.Delay(TimeSpan.FromSeconds(10)));
-            return loading.IsCompletedSuccessfully && loading.Result is { } kanalizer ? IrodoriTts.Text.KatakanaEnglish.Apply(text, kanalizer) : text;
+            return (loading.IsCompletedSuccessfully && loading.Result is { } kanalizer ? IrodoriTts.Text.KatakanaEnglish.Apply(text, kanalizer) : text, null);
         }
 
         app.MapPost("/audio_query", async (HttpContext ctx) =>
         {
             var r = ctx.Request;
             if (StyleIdOf(r) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
-            string reading = await Reading(r, r.Query["text"].ToString());
+            var (reading, tooLong) = await Reading(r, r.Query["text"].ToString());
+            if (tooLong is not null) return tooLong;
             var (read, error) = await MoraPhrases(ctx, style, reading);
             if (error is not null) return error;
             var phrases = read ?? VoicevoxText.ToAccentPhrases(reading);
@@ -375,7 +380,8 @@ internal static class VoicevoxApi
                     : Detail(400, $"読みを解釈できませんでした（カタカナと ' / 、 _ ？ で書いてください）: {text}");
             }
             if (isKana) return Results.Json(VoicevoxText.ToAccentPhrases(text, true));
-            string reading = await Reading(r, text);
+            var (reading, tooLong) = await Reading(r, text);
+            if (tooLong is not null) return tooLong;
             var (read, error) = await MoraPhrases(ctx, style, reading);
             return error ?? Results.Json(read ?? VoicevoxText.ToAccentPhrases(reading));
         });
@@ -474,7 +480,7 @@ internal static class VoicevoxApi
                 {
                     audio = WavFile.Read(new MemoryStream(Convert.FromBase64String(node!.GetValue<string>())));
                 }
-                catch (Exception ex) when (ex is FormatException or InvalidDataException or InvalidOperationException or EndOfStreamException)
+                catch (Exception ex) when (ex is FormatException or InvalidDataException or NotSupportedException or InvalidOperationException or EndOfStreamException)
                 {
                     return Detail(422, $"WAV を読めませんでした: {ex.Message}");
                 }

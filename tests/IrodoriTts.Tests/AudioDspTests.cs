@@ -55,4 +55,19 @@ public class AudioDspTests
         Assert.Equal(1000, audio.Length);
         for (int i = 0; i < 1000; i++) Assert.Equal(samples[0][i], audio.Samples[0][i], 1e-4);
     }
+
+    [Theory]
+    [InlineData(1, 0)]     // no sample size: would divide by zero
+    [InlineData(1, 4)]     // under a byte: likewise
+    [InlineData(1, 12)]
+    [InlineData(2, 4)]     // ADPCM
+    public void WavReadRefusesAnUnsupportedSampleFormatBeforeDecoding(int format, int bits)
+    {
+        using var ms = new MemoryStream();
+        WavFile.WritePcm16(ms, [new float[100]], 24000);
+        var bytes = ms.ToArray();
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(20), (ushort)format);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(34), (ushort)bits);
+        Assert.Throws<NotSupportedException>(() => WavFile.Read(new MemoryStream(bytes)));
+    }
 }

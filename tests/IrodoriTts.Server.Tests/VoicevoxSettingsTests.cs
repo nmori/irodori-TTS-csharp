@@ -344,4 +344,17 @@ public class VoicevoxSettingsTests
         Apply(noNvidia, new VoicevoxSettings { GpuPrecision = "fp32" }, useGpu: true, nvidia: false, webgpu: true);
         Assert.False(noNvidia.ContainsKey("model-precision"));
     }
+
+    [Theory]
+    [InlineData("auto", "auto")]
+    [InlineData("bf16", "bf16")]
+    [InlineData("fp32", "fp32")]
+    public void AWebGpuSettingThatFallsBackToCudaKeepsThePrecision(string precision, string expected)
+    {
+        // No discrete WebGPU GPU on an NVIDIA PC: the automatic choice puts the model on CUDA, where the precision applies.
+        var opts = Opts("--voicevox", "--use_gpu");
+        Assert.Single(Apply(opts, new VoicevoxSettings { GpuBackend = "webgpu", GpuPrecision = precision }, useGpu: true, nvidia: true, webgpu: false));
+        Assert.False(opts.ContainsKey("onnx-device"));
+        Assert.Equal(expected, Args.Str(opts, "model-precision"));
+    }
 }
