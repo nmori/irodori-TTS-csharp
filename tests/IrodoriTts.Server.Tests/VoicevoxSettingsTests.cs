@@ -181,10 +181,38 @@ public class VoicevoxSettingsTests
     public async Task WithAnApiKeyThePageOpensButTheValuesNeedTheKey()
     {
         await using var s = await Start(apiKey: "k");
-        Assert.Equal(HttpStatusCode.OK, (await s.Client.GetAsync("/setting")).StatusCode);
+        var page = await s.Client.GetAsync("/setting");
+        Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        // The page asks for the key when the values answer 401, and sends it with both reads and saves.
+        string html = await page.Content.ReadAsStringAsync();
+        Assert.Contains("id=\"key-box\"", html);
+        Assert.Contains("headers.Authorization = `Bearer ${key}`", html);
         Assert.Equal(HttpStatusCode.Unauthorized, (await s.Client.GetAsync("/setting/values")).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await Post(s, """{"quality":"fast"}""")).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await Post(s, """{"quality":"fast"}""", bearer: "k")).StatusCode);
+    }
+
+    [Fact]
+    public async Task TwoSavesAtOnceKeepEachOthersChanges()
+    {
+        var store = new VoicevoxSettingsStore(null);
+        using var merging = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var first = Task.Run(() => store.Update(current =>
+        {
+            merging.Set();
+            release.Wait();
+            return VoicevoxSettings.FromJson(JsonNode.Parse("""{"quality":"fast"}""")!.AsObject(), current);
+        }));
+        Assert.True(merging.Wait(TimeSpan.FromSeconds(10)));
+        // A second save while the first is still merging waits for it, and merges into what it saved.
+        var second = Task.Run(() => store.Update(current => VoicevoxSettings.FromJson(JsonNode.Parse("""{"song":"on"}""")!.AsObject(), current)));
+        await Task.Delay(100);
+        Assert.False(second.IsCompleted);
+        release.Set();
+        await Task.WhenAll(first, second);
+        Assert.Equal("fast", store.Current.Quality);
+        Assert.Equal("on", store.Current.Song);
     }
 
     [Fact]

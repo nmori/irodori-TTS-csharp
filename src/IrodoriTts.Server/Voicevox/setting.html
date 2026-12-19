@@ -47,6 +47,10 @@
     VOICEVOX の「エンジン」メニューの「再起動」（エンジンが複数あるときは「Irodori-TTS → 再起動」）で反映されます。
   </div>
   <div id="problems" class="banner" hidden></div>
+  <form id="key-box" class="banner" hidden>
+    <label for="key">エンジンが API キー（<code>--api-key</code>）付きで起動しています。設定を読み書きするには、そのキーを入れてください（このタブを閉じるまで覚えます）。</label>
+    <div class="url"><input id="key" type="password" autocomplete="off" spellcheck="false"><button type="submit">使う</button></div>
+  </form>
 
   <section>
     <h2>今の状態</h2>
@@ -153,13 +157,20 @@ function show(state) {
   $("cpu-off-hint").hidden = !state.use_gpu;
 }
 
+// With --api-key the values need the key (Authorization: Bearer), kept for this tab only.
+const keyItem = "irodori-api-key";
+
 async function call(method, body) {
+  const headers = body ? { "Content-Type": "application/json" } : {};
+  const key = sessionStorage.getItem(keyItem);
+  if (key) headers.Authorization = `Bearer ${key}`;
   const r = await fetch("/setting/values", {
     method,
-    headers: body ? { "Content-Type": "application/json" } : {},
+    headers,
     body: body ? JSON.stringify(body) : undefined,
   });
   const json = await r.json().catch(() => ({}));
+  $("key-box").hidden = r.status !== 401;
   if (!r.ok) throw new Error(json.detail ?? json.error?.message ?? `HTTP ${r.status}`);
   return json;
 }
@@ -171,10 +182,20 @@ async function load() {
     $("saved").innerHTML = "";
     const p = document.createElement("span");
     p.className = "error";
-    p.textContent = `エンジンから設定を読めませんでした（${e.message}）。VOICEVOX でエンジンが動いているか確かめてください。`;
+    p.textContent = $("key-box").hidden
+      ? `エンジンから設定を読めませんでした（${e.message}）。VOICEVOX でエンジンが動いているか確かめてください。`
+      : `エンジンから設定を読めませんでした（${e.message}）。API キーを入れてください。`;
     $("saved").append(p);
   }
 }
+
+$("key-box").addEventListener("submit", e => {
+  e.preventDefault();
+  sessionStorage.setItem(keyItem, $("key").value.trim());
+  $("key").value = "";
+  $("saved").textContent = "";
+  load();
+});
 
 async function save(key, value) {
   $("saved").textContent = "保存しています…";

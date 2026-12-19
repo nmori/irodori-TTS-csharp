@@ -1308,15 +1308,12 @@ internal static class VoicevoxApi
             VoicevoxSettings next;
             try
             {
-                next = VoicevoxSettings.FromJson(body, vv.Settings.Current);
+                // The keys sent are merged into the settings as they are when this save gets the store's lock.
+                next = vv.Settings.Update(current => VoicevoxSettings.FromJson(body, current));
             }
             catch (ArgumentException ex)
             {
                 return Fail(422, ex.Message);
-            }
-            try
-            {
-                vv.Settings.Save(next);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {

@@ -456,6 +456,104 @@ public class VoicevoxApiTests
         }
     }
 
+    [Fact]
+    public void UserDict_AWordThatCannotBeRead_IsLeftOutAlone_AndTheFileIsKept()
+    {
+        string file = Path.Combine(Path.GetTempPath(), "irodori-server-tests", Guid.NewGuid().ToString("N"), "dict.json");
+        try
+        {
+            var dict = new VoicevoxUserDict(file);
+            string good = dict.Add("東京", "トーキョー", 0, null, null);
+            // A hand edit breaks one word, and another is not a word at all.
+            var stored = JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+            var bad = stored[good]!.DeepClone().AsObject();
+            bad["pronunciation"] = "ひらがな";
+            string badId = Guid.NewGuid().ToString(), otherId = Guid.NewGuid().ToString();
+            stored[badId] = bad;
+            stored[otherId] = 3;
+            string original = stored.ToJsonString();
+            File.WriteAllText(file, original);
+
+            var again = new VoicevoxUserDict(file);
+            Assert.Equal(new[] { good }, again.Read().Select(w => w.Key));
+            Assert.Equal("トーキョー駅", again.Apply("東京駅"));
+            Assert.Contains("2 語", again.LoadError);
+            Assert.Contains(badId, again.LoadError);
+            Assert.Contains(otherId, again.LoadError);
+            // The next change writes the file without them, so the file as it was is kept next to it.
+            Assert.Equal(original, File.ReadAllText(file + ".bak"));
+            again.Add("大阪", "オーサカ", 0, null, null);
+            Assert.Equal(2, new VoicevoxUserDict(file).Read().Count);
+            Assert.Equal(original, File.ReadAllText(file + ".bak"));
+
+            // A file that is not JSON at all starts empty, and is kept too.
+            File.WriteAllText(file, "{ not json");
+            var broken = new VoicevoxUserDict(file);
+            Assert.Empty(broken.Read());
+            Assert.Contains("空の辞書", broken.LoadError);
+            Assert.Equal("{ not json", File.ReadAllText(file + ".bak"));
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(file)!, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void UserDict_AChangeThatCannotBeSaved_ChangesNothing()
+    {
+        string file = Path.Combine(Path.GetTempPath(), "irodori-server-tests", Guid.NewGuid().ToString("N"), "dict.json");
+        try
+        {
+            var dict = new VoicevoxUserDict(file);
+            string id = dict.Add("東京", "トーキョー", 0, null, null);
+            string saved = File.ReadAllText(file);
+            // The temporary file cannot be written (a folder is in its place).
+            Directory.CreateDirectory(file + ".tmp");
+
+            void Unchanged()
+            {
+                Assert.Equal(new[] { id }, dict.Read().Select(w => w.Key));
+                Assert.Equal("トーキョー駅とオーサカ", dict.Apply("東京駅とオーサカ"));
+                Assert.Equal("トーキョーと大阪", dict.Apply("東京と大阪"));
+                Assert.Equal(saved, File.ReadAllText(file));
+            }
+            Assert.NotNull(Throws(() => dict.Add("大阪", "オーサカ", 0, null, null)));
+            Unchanged();
+            Assert.NotNull(Throws(() => dict.Rewrite(id, "東京", "トキオ", 0, null, null)));
+            Unchanged();
+            Assert.NotNull(Throws(() => dict.Delete(id)));
+            Unchanged();
+            var import = new JsonObject { [Guid.NewGuid().ToString()] = dict.Read()[id]!.DeepClone() };
+            import.First().Value!["surface"] = "大阪";
+            Assert.NotNull(Throws(() => dict.Import(import, overwrite: true)));
+            Unchanged();
+
+            // Once the file can be written, the same request goes through once (no word left over from the failure).
+            Directory.Delete(file + ".tmp");
+            dict.Add("大阪", "オーサカ", 0, null, null);
+            Assert.Equal(2, dict.Read().Count);
+            Assert.Equal(2, new VoicevoxUserDict(file).Read().Count);
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(file)!, recursive: true);
+        }
+
+        static Exception? Throws(Action action)
+        {
+            try
+            {
+                action();
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return ex;
+            }
+        }
+    }
+
     private static async Task<AudioData> SynthesisWav(TestServer s, JsonObject query, int style, string extra = "")
     {
         var r = await s.PostJsonAsync($"/synthesis?speaker={style}{extra}", query.ToJsonString());

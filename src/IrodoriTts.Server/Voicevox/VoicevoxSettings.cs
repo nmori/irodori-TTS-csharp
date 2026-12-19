@@ -183,11 +183,16 @@ public sealed class VoicevoxSettingsStore
         }
     }
 
-    /// <summary>Apply and save <paramref name="settings"/>; the file is replaced whole (written next to it, then moved).</summary>
-    public void Save(VoicevoxSettings settings)
+    /// <summary>
+    /// Change the settings: <paramref name="change"/> makes the new settings from the current ones, which are saved and
+    /// then applied, all under one lock (two pages saving at once each keep the other's change). The file is replaced
+    /// whole (written next to it, then moved); when that fails nothing changes. Returns the new settings.
+    /// </summary>
+    public VoicevoxSettings Update(Func<VoicevoxSettings, VoicevoxSettings> change)
     {
         lock (_gate)
         {
+            var settings = change(_current);
             if (FilePath is not null)
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(FilePath))!);
@@ -196,6 +201,7 @@ public sealed class VoicevoxSettingsStore
                 File.Move(temp, FilePath, overwrite: true);
             }
             _current = settings;
+            return settings;
         }
     }
 }

@@ -42,33 +42,67 @@ public sealed class VoicevoxUserDict
         "|[クツフヴグ][ァ]|[ウクスツフヴグズ][ィ]|[ウクツフヴグ][ェォ]|[ァ-ヴー])", RegexOptions.CultureInvariant);
 
     private readonly object _gate = new();
-    private readonly Dictionary<string, JsonObject> _words = new(StringComparer.OrdinalIgnoreCase);
+    // Replaced whole by each change, once the file has it (see Commit).
+    private Dictionary<string, JsonObject> _words = new(StringComparer.OrdinalIgnoreCase);
     private List<(string Surface, string Pronunciation, int Priority)>? _entries;
 
     /// <summary>The file the dictionary is kept in (null: in memory only).</summary>
     public string? FilePath { get; }
 
-    /// <summary>Why the file could not be read at start-up (the dictionary then starts empty), or null.</summary>
+    /// <summary>
+    /// What could not be read at start-up, or null: the whole file (the dictionary then starts empty) or some words
+    /// (the others are used). Either way the file as it was is copied to <c>.bak</c> next to it first, since the next
+    /// change writes the file without what could not be read.
+    /// </summary>
     public string? LoadError { get; }
 
     public VoicevoxUserDict(string? filePath)
     {
         FilePath = filePath;
         if (filePath is null || !File.Exists(filePath)) return;
+        var skipped = new List<string>();
         try
         {
-            if (JsonNode.Parse(File.ReadAllText(filePath)) is JsonObject stored)
+            if (JsonNode.Parse(File.ReadAllText(filePath)) is not JsonObject stored) throw new JsonException("JSON のオブジェクトではありません。");
+            foreach (var (id, node) in stored)
             {
-                foreach (var (id, word) in stored)
+                // A word that fails VOICEVOX's checks (a hand edit, or a check added since) is left out on its own.
+                try
                 {
-                    if (word is JsonObject w) _words[id] = Normalize(w);
+                    _words[id] = node is JsonObject w ? Normalize(w) : throw new ArgumentException("オブジェクトではありません。");
+                }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+                {
+                    skipped.Add($"{id}（{ex.Message}）");
                 }
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException)
         {
             _words.Clear();
-            LoadError = $"ユーザー辞書 {filePath} を読めませんでした（空の辞書で始めます）: {ex.Message}";
+            LoadError = $"ユーザー辞書 {filePath} を読めませんでした（空の辞書で始めます）: {ex.Message}{Backup(filePath)}";
+            return;
+        }
+        if (skipped.Count > 0)
+        {
+            const int shown = 5;
+            string list = string.Join("、", skipped.Take(shown)) + (skipped.Count > shown ? $" ほか {skipped.Count - shown} 語" : "");
+            LoadError = $"ユーザー辞書 {filePath} の {skipped.Count} 語を読めませんでした（ほかの {_words.Count} 語は使います）: {list}{Backup(filePath)}";
+        }
+    }
+
+    // Copy the file as it was read to .bak (the note for LoadError).
+    private static string Backup(string filePath)
+    {
+        string backup = filePath + ".bak";
+        try
+        {
+            File.Copy(filePath, backup, overwrite: true);
+            return $"。元のファイルは {backup} に残しました";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return $"。元のファイルを {backup} に残せませんでした（{ex.Message}）";
         }
     }
 
@@ -91,8 +125,9 @@ public sealed class VoicevoxUserDict
         {
             if (_words.Count >= MaxWords) throw new ArgumentException($"ユーザー辞書に登録できる単語は {MaxWords} 語までです。");
             string id = Guid.NewGuid().ToString();
-            _words[id] = word;
-            Changed();
+            var next = Copy();
+            next[id] = word;
+            Commit(next);
             return id;
         }
     }
@@ -104,8 +139,9 @@ public sealed class VoicevoxUserDict
         lock (_gate)
         {
             if (!_words.ContainsKey(id)) return false;
-            _words[id] = word;
-            Changed();
+            var next = Copy();
+            next[id] = word;
+            Commit(next);
             return true;
         }
     }
@@ -115,8 +151,10 @@ public sealed class VoicevoxUserDict
     {
         lock (_gate)
         {
-            if (!_words.Remove(id)) return false;
-            Changed();
+            if (!_words.ContainsKey(id)) return false;
+            var next = Copy();
+            next.Remove(id);
+            Commit(next);
             return true;
         }
     }
@@ -138,11 +176,12 @@ public sealed class VoicevoxUserDict
         {
             int added = incoming.Count(x => !_words.ContainsKey(x.Id));
             if (_words.Count + added > MaxWords) throw new ArgumentException($"ユーザー辞書に登録できる単語は {MaxWords} 語までです。");
+            var next = Copy();
             foreach (var (id, word) in incoming)
             {
-                if (overwrite || !_words.ContainsKey(id)) _words[id] = word;
+                if (overwrite || !next.ContainsKey(id)) next[id] = word;
             }
-            Changed();
+            Commit(next);
         }
     }
 
@@ -286,17 +325,24 @@ public sealed class VoicevoxUserDict
         };
     }
 
-    // Called under _gate: drop the matching list and write the file whole (through a temporary file, so a crash
-    // leaves the old dictionary rather than half of it).
-    private void Changed()
+    // Called under _gate: the words to change (the words in use are not touched until the file has the change).
+    private Dictionary<string, JsonObject> Copy() => new(_words, StringComparer.OrdinalIgnoreCase);
+
+    // Called under _gate: write the changed words to the file whole (through a temporary file, so a crash leaves the
+    // old dictionary rather than half of it), then use them. A failed write throws and changes nothing, so the
+    // request that failed can be sent again.
+    private void Commit(Dictionary<string, JsonObject> next)
     {
+        if (FilePath is not null)
+        {
+            var all = new JsonObject();
+            foreach (var (id, word) in next) all[id] = word.DeepClone();
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(FilePath))!);
+            string temp = FilePath + ".tmp";
+            File.WriteAllText(temp, all.ToJsonString(new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
+            File.Move(temp, FilePath, overwrite: true);
+        }
+        _words = next;
         _entries = null;
-        if (FilePath is null) return;
-        var all = new JsonObject();
-        foreach (var (id, word) in _words) all[id] = word.DeepClone();
-        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(FilePath))!);
-        string temp = FilePath + ".tmp";
-        File.WriteAllText(temp, all.ToJsonString(new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
-        File.Move(temp, FilePath, overwrite: true);
     }
 }
