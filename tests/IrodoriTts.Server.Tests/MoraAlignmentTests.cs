@@ -231,12 +231,12 @@ public class MoraAlignmentTests
         {
             var query = VoicevoxMoraQuery.Parse(VoicevoxMoraQuery.FromKana("キョ'ーワ、ハレ'"));
             var readings = new VoicevoxReadings(file);
-            readings.Remember(query, "今日は、晴れ", ["今日は、", "晴れ"]);
+            readings.Remember(query, "今日は、晴れ", ["今日は、", "晴れ"], "voice");
             readings.Save();
             var again = new VoicevoxReadings(file);
             Assert.Null(again.LoadError);
             Assert.Equal("今日は、晴れ", again.TextOf(query));
-            Assert.Equal(2, again.AccentOf(query, 1));
+            Assert.Equal(2, again.AccentOf(query, 1, "voice"));
             // A retyped segment is said as kana, the rest as written.
             var retyped = VoicevoxMoraQuery.Parse(VoicevoxMoraQuery.FromKana("キョ'ーワ、アメ'"));
             Assert.Equal("今日は、アメ", again.TextOf(retyped));
@@ -285,6 +285,203 @@ public class MoraAlignmentTests
         // Moved to 1: the first goes up, the second down.
         Assert.Equal([5.75, 5.65, 0, 5.55], VoicevoxMoraQuery.AccentPitches([5.6, 5.8, 0, 5.7], 4, 1));
         Assert.Equal([5.6, 5.8, 0, 5.7], VoicevoxMoraQuery.AccentPitches([5.6, 5.8, 0, 5.7], 4, 4));
+    }
+
+    [Fact]
+    public void Align_DoesNotPutンOnAConsonantN()
+    {
+        // ア, a weak ン at frame 3 (the blank is likelier there), ナ: ン is not taken for the n after it.
+        var lattice = Lattice(12, ("a", 1), ("a", 2), ("n", 4), ("n", 5), ("n", 6), ("n", 7), ("a", 8), ("a", 9));
+        int classes = lattice.Classes;
+        lattice.LogProbs[3 * classes] = -0.3f;
+        lattice.LogProbs[3 * classes + lattice.IndexOf("N")] = -0.7f;
+        var targets = new List<SegmentTarget> { new([new MoraTarget(null, "a"), new MoraTarget(null, "N"), new MoraTarget("n", "a")], false) };
+        var spans = MoraAlignment.Align(lattice, Tone(0.3), Rate, targets)[0].Moras;
+        int Sample(double frame) => (int)Math.Round((0.01 + frame * 0.02) * Rate);
+        Assert.Equal(Sample(2.5), spans[1].Start);
+        Assert.Equal(Sample(3.5), spans[2].Start);
+    }
+
+    [Fact]
+    public void Align_SharesTheSpeechEvenly_WhenItsTableWouldBeTooLarge()
+    {
+        // 3,000 morae (6,000 phonemes, a frame each) and 1,000 frames after them: past the table's limit.
+        const int rate = 8000, morae = 3000;
+        var heard = Enumerable.Range(0, 2 * morae).Select(i => (i % 2 == 0 ? "k" : "a", i)).ToArray();
+        var lattice = Lattice(2 * morae + 1000, heard);
+        Assert.True((long)lattice.Frames * (4 * morae + 1) > MoraAlignment.MaxCells);
+        var audio = new float[(int)(lattice.Frames * 0.02 * rate)];
+        for (int i = 0; i < audio.Length; i++) audio[i] = 0.3f * MathF.Sin(2 * MathF.PI * 200 * i / rate);
+        var targets = new List<SegmentTarget> { new(Enumerable.Repeat(new MoraTarget("k", "a"), morae).ToList(), false) };
+        var spans = MoraAlignment.Align(lattice, audio, rate, targets)[0].Moras;
+        var lengths = spans.Select(s => s.End - s.Start).ToList();
+        Assert.InRange(lengths.Max() - lengths.Min(), 0, 1);
+    }
+
+    [Fact]
+    public void Partition_FindsTheSameCutsAsTryingEveryEarlierCut()
+    {
+        var random = new Random(7);
+        for (int trial = 0; trial < 40; trial++)
+        {
+            int n = random.Next(0, 40), k = random.Next(1, 8), frame = 0;
+            var moras = new List<DecodedMora>();
+            var silences = new List<(int, int)>();
+            var lattice = Lattice(1);
+            for (int i = 0; i < n; i++)
+            {
+                moras.Add(new DecodedMora(null, "a", frame, frame + 1));
+                frame += 3;
+                if (random.Next(3) == 0)
+                {
+                    int gap = random.Next(1, 30);
+                    silences.Add(((int)(lattice.TimeOf(frame - 1) * Rate), (int)(lattice.TimeOf(frame + gap) * Rate)));
+                    frame += gap;
+                }
+            }
+            var weights = Enumerable.Range(0, k).Select(_ => (double)random.Next(0, 10)).ToList();
+            Assert.Equal(TryingEveryCut(moras, weights, lattice, silences, Rate), VoicevoxMoraMode.Partition(moras, weights, lattice, silences, Rate));
+        }
+    }
+
+    /// <summary><see cref="VoicevoxMoraMode.Partition"/> as it was first written: each cut tried against every earlier one.</summary>
+    private static int[] TryingEveryCut(IReadOnlyList<DecodedMora> moras, IReadOnlyList<double> weights, PhonemeLattice lattice,
+        IReadOnlyList<(int Start, int End)> silences, int rate)
+    {
+        int k = weights.Count, n = moras.Count;
+        var cuts = new int[k + 1];
+        cuts[k] = n;
+        if (k <= 1 || n == 0) return cuts;
+        var silence = new double[n + 1];
+        for (int c = 1; c < n; c++)
+        {
+            int a = (int)(lattice.TimeOf(moras[c - 1].LastFrame + 0.5) * rate), b = (int)(lattice.TimeOf(moras[c].Frame - 0.5) * rate);
+            foreach (var (start, end) in silences) silence[c] += Math.Max(0, Math.Min(end, b) - Math.Max(start, a)) / (double)rate;
+        }
+        double total = weights.Sum(), done = 0;
+        var best = new double[k, n + 1];
+        var from = new int[k, n + 1];
+        for (int c = 0; c <= n; c++) best[0, c] = c == 0 ? 0 : double.NegativeInfinity;
+        for (int i = 1; i < k; i++)
+        {
+            done += weights[i - 1];
+            double expected = total > 0 ? done / total : i / (double)k;
+            for (int c = 0; c <= n; c++)
+            {
+                best[i, c] = double.NegativeInfinity;
+                for (int p = 0; p <= c; p++)
+                {
+                    if (double.IsNegativeInfinity(best[i - 1, p])) continue;
+                    double v = best[i - 1, p] + (p == c ? 0 : silence[c]) - 0.5 * Math.Abs(c / (double)n - expected);
+                    if (v > best[i, c])
+                    {
+                        best[i, c] = v;
+                        from[i, c] = p;
+                    }
+                }
+            }
+        }
+        int at = 0;
+        double top = double.NegativeInfinity;
+        for (int c = 0; c <= n; c++)
+        {
+            if (best[k - 1, c] > top)
+            {
+                top = best[k - 1, c];
+                at = c;
+            }
+        }
+        for (int i = k - 1; i >= 1; i--)
+        {
+            cuts[i] = at;
+            at = from[i, at];
+        }
+        return cuts;
+    }
+
+    [Fact]
+    public void Words_AreNotLookedFor_InAPieceTooLongToLineUp()
+    {
+        string text = string.Concat(Enumerable.Repeat("あ山", 1100));
+        var heard = Enumerable.Range(0, 3300).Select(i => new DecodedMora(null, "a", 10 * i, 10 * i + 5)).ToList();
+        Assert.Empty(VoicevoxMoraMode.WordCuts(text, heard));
+    }
+
+    /// <summary>A query of kana whose morae have the given vowel lengths and pitch (and the given accents).</summary>
+    private static VoicevoxMoraQuery Valued(string kana, double[] values, params int[] accents)
+    {
+        var phrases = VoicevoxMoraQuery.FromKana(kana)!;
+        var moras = phrases.SelectMany(p => p!["moras"]!.AsArray()).Select(m => m!.AsObject()).ToList();
+        for (int i = 0; i < moras.Count; i++)
+        {
+            moras[i]["vowel_length"] = values[i];
+            moras[i]["pitch"] = 5 + values[i];
+        }
+        for (int i = 0; i < accents.Length; i++) phrases[i]!["accent"] = accents[i];
+        return VoicevoxMoraQuery.Parse(phrases);
+    }
+
+    [Fact]
+    public void Readings_TellSentencesOfTheSameReadingApart()
+    {
+        string file = Path.Combine(Path.GetTempPath(), $"irodori-readings-{Guid.NewGuid():N}.json");
+        try
+        {
+            // 雨 and 飴 (both アメ) said by the same voice, and 雨 by another.
+            var rain = Valued("アメ", [0.1234, 0.2], 1);
+            var candy = Valued("アメ", [0.1111, 0.25], 2);
+            var rainToo = Valued("アメ", [0.13, 0.21], 2);
+            var readings = new VoicevoxReadings(file);
+            readings.Remember(rain, "雨", ["雨"], "voice 1\n雨");
+            readings.Remember(candy, "飴", ["飴"], "voice 1\n飴");
+            readings.Remember(rainToo, "雨", ["雨"], "voice 2\n雨");
+            readings.Save();
+            foreach (var r in new[] { readings, new VoicevoxReadings(file) })
+            {
+                Assert.Equal("雨", r.TextOf(rain));
+                Assert.Equal("飴", r.TextOf(candy));
+                Assert.Equal("雨", r.TextOf(rainToo));
+                // A mora edited: still the sentence most of its values were measured from.
+                Assert.Equal("雨", r.TextOf(Valued("アメ", [0.1234, 0.3])));
+                // Each speech's accent as it was reported.
+                Assert.Equal(1, r.AccentOf(rain, 0, "voice 1\n雨"));
+                Assert.Equal(2, r.AccentOf(candy, 0, "voice 1\n飴"));
+                Assert.Equal(2, r.AccentOf(rainToo, 0, "voice 2\n雨"));
+            }
+            // Measured again (another style, /mora_data): those values name the sentence too.
+            var again = Valued("アメ", [0.15, 0.22]);
+            readings.Heard(again, "飴");
+            Assert.Equal("飴", readings.TextOf(again));
+        }
+        finally
+        {
+            File.Delete(file);
+        }
+    }
+
+    [Fact]
+    public void Readings_AreSavedAgain_AfterAFailedWrite()
+    {
+        string file = Path.Combine(Path.GetTempPath(), $"irodori-readings-{Guid.NewGuid():N}.json");
+        try
+        {
+            // A directory where the file goes: the write fails.
+            Directory.CreateDirectory(file);
+            var query = VoicevoxMoraQuery.Parse(VoicevoxMoraQuery.FromKana("ハレ'"));
+            var readings = new VoicevoxReadings(file);
+            readings.Remember(query, "晴れ", ["晴れ"], "voice");
+            readings.Save();
+            Assert.False(File.Exists(file));
+            Directory.Delete(file);
+            readings.Save();
+            Assert.Equal("晴れ", new VoicevoxReadings(file).TextOf(query));
+        }
+        finally
+        {
+            if (Directory.Exists(file)) Directory.Delete(file);
+            File.Delete(file);
+            File.Delete(file + ".tmp");
+        }
     }
 
     [Fact]

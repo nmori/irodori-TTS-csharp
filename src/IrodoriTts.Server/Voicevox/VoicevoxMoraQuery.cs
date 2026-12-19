@@ -28,6 +28,13 @@ internal sealed class VoicevoxMoraQuery
     /// <summary>Each segment's phrases [First, First + Count).</summary>
     public List<(int First, int Count)> Segments { get; } = new();
 
+    /// <summary>
+    /// Whether the query was made with mora editing off (see <see cref="VoicevoxText.ToAccentPhrases"/>): every mora a
+    /// character with the placeholder phonemes (a), length and pitch. あ, ア and ー, kana of that vowel, are spelt
+    /// with it as far as <see cref="Targets"/> can tell, but their values were never measured: none is an edit.
+    /// </summary>
+    public bool IsUnmeasured { get; }
+
     public VoicevoxMoraQuery(List<QueryPhrase> phrases)
     {
         Phrases = phrases;
@@ -40,6 +47,9 @@ internal sealed class VoicevoxMoraQuery
                 first = i + 1;
             }
         }
+        var all = phrases.SelectMany(p => p.Moras).ToList();
+        IsUnmeasured = all.Count > 0 && all.All(m => m.Consonant is null && m.Vowel == "a" && m.ConsonantLength is null
+            && m.VowelLength == VoicevoxText.MoraSeconds && m.Pitch == VoicevoxText.MoraPitch);
     }
 
     public static VoicevoxMoraQuery Parse(JsonNode? accentPhrases)
@@ -134,7 +144,8 @@ internal sealed class VoicevoxMoraQuery
 
     /// <summary>
     /// The edits of the query against <paramref name="baseline"/> (what the speech its values were taken from
-    /// measures), placed on the speech at <paramref name="spans"/>.
+    /// measures), placed on the speech at <paramref name="spans"/>; none in a query made with mora editing off
+    /// (<see cref="IsUnmeasured"/>).
     /// </summary>
     public MoraEdits Edits((MoraMeasure[][] Moras, double[] Pauses) baseline, SegmentSpan[] spans)
     {
@@ -155,7 +166,7 @@ internal sealed class VoicevoxMoraQuery
             for (int m = 0; m < moras.Count; m++)
             {
                 consonant[s][m] = vowel[s][m] = 1;
-                if (targets[s].Moras[m].IsOpaque) continue;
+                if (IsUnmeasured || targets[s].Moras[m].IsOpaque) continue;
                 var q = moras[m];
                 var b = baseline.Moras[s][m];
                 consonant[s][m] = Ratio(q.ConsonantLength, b.ConsonantLength);
@@ -163,7 +174,7 @@ internal sealed class VoicevoxMoraQuery
                 pitch[s][m] = q.Pitch > 0 && b.Pitch > 0 && Math.Abs(q.Pitch - b.Pitch) >= PitchTolerance ? q.Pitch - b.Pitch : 0;
             }
             // The pause of a segment of characters only (a query made with mora editing off) is not measured either.
-            if (PauseOf(s) is { } p && targets[s].Moras.Any(t => !t.IsOpaque) && Math.Abs(p.PauseLength - baseline.Pauses[s]) >= LengthTolerance)
+            if (PauseOf(s) is { } p && !IsUnmeasured && targets[s].Moras.Any(t => !t.IsOpaque) && Math.Abs(p.PauseLength - baseline.Pauses[s]) >= LengthTolerance)
                 pauses[s] = Math.Max(0, p.PauseLength);
         }
         var questions = new List<int>();

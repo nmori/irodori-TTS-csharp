@@ -43,6 +43,12 @@ internal static class MoraAlignment
     /// <summary>Lengths are reported to this many decimals (and compared at it).</summary>
     public const int Decimals = 4;
 
+    /// <summary>
+    /// The most frames × states the alignment keeps a back-pointer (a byte) for: 64 MB, some 1,700 morae (about 4
+    /// minutes of speech: 50 frames a second, some 7 morae a second, 3.5 states a mora); past it the morae share the speech evenly.
+    /// </summary>
+    public const long MaxCells = 64L << 20;
+
     public static List<DecodedPhoneme> Decode(PhonemeLattice lattice)
     {
         var list = new List<DecodedPhoneme>();
@@ -96,8 +102,8 @@ internal static class MoraAlignment
 
     /// <summary>
     /// Where the morae of <paramref name="segments"/> are in <paramref name="audio"/>. A pause between segments may or
-    /// may not be heard; any silence there is the pause. When the morae cannot be placed (fewer frames than phonemes)
-    /// they share the speech evenly.
+    /// may not be heard; any silence there is the pause. When the morae cannot be placed (fewer frames than phonemes,
+    /// or more frames × phonemes than <see cref="MaxCells"/>) they share the speech evenly.
     /// </summary>
     public static SegmentSpan[] Align(PhonemeLattice lattice, float[] audio, int rate, IReadOnlyList<SegmentTarget> segments)
     {
@@ -106,18 +112,20 @@ internal static class MoraAlignment
         var moraUnits = segments.Select(s => new (int Consonant, int Vowel, int Wild, int WildIndex, int WildCount)[s.Moras.Count]).ToArray();
         int pau = lattice.IndexOf("pau"), sil = lattice.IndexOf("sil");
         int[] Classes(params string?[] tokens) => tokens.Where(t => t is not null).Select(t => lattice.IndexOf(t!)).Where(i => i > 0).Distinct().ToArray();
+        // A vowel voiced or devoiced (a / A); ン and ッ as they are (n is a consonant).
+        int[] VowelClasses(MoraTarget t) => t.IsOpaque ? [] : t.Vowel is "N" or "cl" ? Classes(t.Vowel) : Classes(t.Vowel, t.Vowel!.ToLowerInvariant(), t.Vowel.ToUpperInvariant());
         for (int s = 0; s < segments.Count; s++)
         {
             var moras = segments[s].Moras;
             for (int m = 0; m < moras.Count;)
             {
                 var target = moras[m];
-                int[] vowel = target.IsOpaque ? [] : Classes(target.Vowel, target.Vowel!.ToLowerInvariant(), target.Vowel.ToUpperInvariant());
+                int[] vowel = VowelClasses(target);
                 if (vowel.Length == 0)
                 {
                     // A run of morae with no phonemes (or none the recognizer knows): one unit, shared evenly.
                     int end = m;
-                    while (end < moras.Count && (moras[end].IsOpaque || Classes(moras[end].Vowel, moras[end].Vowel!.ToLowerInvariant(), moras[end].Vowel!.ToUpperInvariant()).Length == 0)) end++;
+                    while (end < moras.Count && VowelClasses(moras[end]).Length == 0) end++;
                     units.Add(new Unit(Kind.Wild, [], false));
                     for (int k = m; k < end; k++) moraUnits[s][k] = (-1, -1, units.Count - 1, k - m, end - m);
                     m = end;
@@ -228,11 +236,11 @@ internal static class MoraAlignment
     {
         int frames = lattice.Frames, classes = lattice.Classes, count = units.Count;
         int states = 2 * count + 1;   // blank, unit 0, blank, unit 1, …, blank
-        if (frames == 0) return null;
+        if (frames == 0 || (long)frames * states > MaxCells) return null;
         var emit = new float[states];
         var score = new double[states];
         var next = new double[states];
-        var back = new int[frames * states];
+        var back = new byte[frames * states];   // how many states back each came from (0 to 4)
         Array.Fill(score, double.NegativeInfinity);
 
         bool SameLabel(int a, int b) =>
@@ -292,7 +300,7 @@ internal static class MoraAlignment
                     }
                 }
                 next[s] = best + emit[s];
-                back[f * states + s] = from;
+                back[f * states + s] = (byte)(s - from);
             }
             (score, next) = (next, score);
         }
@@ -304,7 +312,7 @@ internal static class MoraAlignment
         for (int f = frames - 1; f >= 0; f--)
         {
             if (state % 2 == 1) firstFrame[(state - 1) / 2] = f;
-            if (f > 0) state = back[f * states + state];
+            if (f > 0) state -= back[f * states + state];
         }
         for (int k = 0; k < count; k++) if (firstFrame[k] < 0 && !units[k].Optional) return null;
         return firstFrame;

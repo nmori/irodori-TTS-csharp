@@ -214,22 +214,30 @@ public class VoicevoxMoraTests
         Assert.Equal("今日は、コンバンワ、", s.Engine.Requests[^1].Text);
     }
 
-    [Fact]
-    public async Task QueryMadeWithMoraEditingOff_IsNotEdited()
+    [Theory]
+    [InlineData("今日は。")]
+    [InlineData("ああ、コーヒー。")]   // characters that are kana of the placeholder's vowel (a) are not measured either
+    public async Task QueryMadeWithMoraEditingOff_IsNotEdited(string text)
     {
         await using var s = await Start(Konnichiwa());
         int style = await Style(s);
         // Characters as morae, with the placeholder lengths and pitch.
         var query = new JsonObject
         {
-            ["accent_phrases"] = VoicevoxText.ToAccentPhrases("今日は。"),
+            ["accent_phrases"] = VoicevoxText.ToAccentPhrases(text),
             ["speedScale"] = 1.0, ["pitchScale"] = 0.0, ["intonationScale"] = 1.0, ["volumeScale"] = 1.0,
             ["prePhonemeLength"] = 0.1, ["postPhonemeLength"] = 0.1, ["outputSamplingRate"] = 48000, ["outputStereo"] = false,
         };
         var wav = await Synthesis(s, query, style);
         Assert.Equal((int)Math.Round(0.7 * 48000), wav.Samples[0].Length);
         Assert.InRange(MedianF0(wav, 0.15, 0.55), 435, 445);
-        Assert.Equal("今日は。", s.Engine.Requests[^1].Text);
+        Assert.Equal(text, s.Engine.Requests[^1].Text);
+
+        // Measured (an accent changed): the values are what the speech measures, so still not edits.
+        var r = await s.PostJsonAsync($"/mora_data?speaker={style}", query["accent_phrases"]!.ToJsonString());
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        query["accent_phrases"] = JsonNode.Parse(await r.Content.ReadAsStringAsync());
+        Assert.Equal(wav.Samples[0].Length, (await Synthesis(s, query, style)).Samples[0].Length);
     }
 
     [Fact]

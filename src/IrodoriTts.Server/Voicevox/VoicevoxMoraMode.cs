@@ -14,8 +14,18 @@ public sealed class VoicevoxReadings
 {
     public const int MaxSentences = 3000, MaxSegments = 10000, MaxAccents = 20000;
 
+    /// <summary>Sentences kept for one reading (雨 and 飴 both read アメ).</summary>
+    public const int MaxSentencesPerReading = 8;
+
+    /// <summary>
+    /// A sentence a query's morae were read from, and the values (each mora's vowel length and pitch) they were
+    /// reported with: of sentences that read the same, the one whose speech a query's values were measured from.
+    /// </summary>
+    private sealed record Sentence(string Text, double[] Values);
+
     private readonly object _gate = new();
-    private readonly OrderedDictionary<string, string> _sentences = new();
+    private readonly object _fileGate = new();
+    private readonly OrderedDictionary<string, List<Sentence>> _sentences = new();
     private readonly OrderedDictionary<string, string> _segments = new();
     private readonly OrderedDictionary<string, int> _accents = new();
     private bool _saving, _dirty;
@@ -33,7 +43,14 @@ public sealed class VoicevoxReadings
         try
         {
             if (JsonNode.Parse(File.ReadAllText(filePath)) is not JsonObject json) return;
-            foreach (var (k, v) in json["sentences"] as JsonObject ?? []) if (v is JsonValue s && s.TryGetValue<string>(out var t)) _sentences[k] = t;
+            foreach (var (k, v) in json["sentences"] as JsonObject ?? [])
+            {
+                var list = (v as JsonArray ?? []).OfType<JsonObject>()
+                    .Where(o => o["text"] is JsonValue t && t.TryGetValue<string>(out _) && o["values"] is JsonArray)
+                    .Select(o => new Sentence((string)o["text"]!, ((JsonArray)o["values"]!).Select(n => n is JsonValue x && x.TryGetValue<double>(out var d) ? d : double.NaN).ToArray()))
+                    .ToList();
+                if (list.Count > 0) _sentences[k] = list;
+            }
             foreach (var (k, v) in json["segments"] as JsonObject ?? []) if (v is JsonValue s && s.TryGetValue<string>(out var t)) _segments[k] = t;
             foreach (var (k, v) in json["accents"] as JsonObject ?? []) if (v is JsonValue s && s.TryGetValue<int>(out var a)) _accents[k] = a;
         }
@@ -58,39 +75,81 @@ public sealed class VoicevoxReadings
         return true;
     }
 
+    /// <summary>Each mora's vowel length and pitch, as reported (rounded as they are).</summary>
+    private static double[] Values(VoicevoxMoraQuery query) =>
+        query.Phrases.SelectMany(p => p.Moras).SelectMany(m => new[] { m.VowelLength, m.Pitch }).Select(v => Math.Round(v, MoraAlignment.Decimals)).ToArray();
+
     /// <summary>
     /// The text the morae of <paramref name="query"/> say: the sentence they were read from, else each segment's
-    /// (the kana of a segment the user retyped).
+    /// (the kana of a segment the user retyped). Of sentences that read the same, the one most of the query's values
+    /// were measured from (the user edits a few), else the most recent.
     /// </summary>
     internal string TextOf(VoicevoxMoraQuery query)
     {
         lock (_gate)
         {
-            if (Use(_sentences, query.Key, out var sentence)) return sentence;
+            if (Use(_sentences, query.Key, out var sentences))
+            {
+                var values = Values(query);
+                int Matches(Sentence s) => s.Values.Length != values.Length ? -1 : s.Values.Where((v, i) => v == values[i]).Count();
+                var best = sentences[^1];
+                for (int i = sentences.Count - 2; i >= 0; i--) if (Matches(sentences[i]) > Matches(best)) best = sentences[i];
+                sentences.Remove(best);
+                sentences.Add(best);
+                return best.Text;
+            }
             return string.Concat(Enumerable.Range(0, query.Segments.Count).Select(s =>
                 Use(_segments, query.SegmentKey(s), out var text) ? text : query.SegmentText(s)));
         }
     }
 
-    /// <summary>Remember that <paramref name="query"/> was read from <paramref name="sentence"/> (its segments from <paramref name="segments"/>).</summary>
-    internal void Remember(VoicevoxMoraQuery query, string sentence, IReadOnlyList<string> segments)
+    /// <summary>Remember <paramref name="query"/>'s values as said of <paramref name="sentence"/> (whether anything changed).</summary>
+    private bool Add(VoicevoxMoraQuery query, string sentence)
+    {
+        var heard = new Sentence(sentence, Values(query));
+        var sentences = _sentences.TryGetValue(query.Key, out var kept) ? kept : [];
+        bool same = sentences.Count > 0 && sentences[^1].Text == sentence && sentences[^1].Values.SequenceEqual(heard.Values);
+        sentences.RemoveAll(s => s.Values.SequenceEqual(heard.Values));
+        sentences.Add(heard);
+        while (sentences.Count > MaxSentencesPerReading) sentences.RemoveAt(0);
+        Put(_sentences, query.Key, sentences, MaxSentences);
+        return !same;
+    }
+
+    /// <summary>
+    /// Remember that <paramref name="query"/> was read from <paramref name="sentence"/> (its segments from
+    /// <paramref name="segments"/>), its accents as reported for <paramref name="speech"/> (what was said, by which
+    /// voice).
+    /// </summary>
+    internal void Remember(VoicevoxMoraQuery query, string sentence, IReadOnlyList<string> segments, string speech)
     {
         lock (_gate)
         {
-            Put(_sentences, query.Key, sentence, MaxSentences);
+            Add(query, sentence);
             for (int s = 0; s < query.Segments.Count && s < segments.Count; s++) Put(_segments, query.SegmentKey(s), segments[s], MaxSegments);
-            for (int p = 0; p < query.Phrases.Count; p++) Put(_accents, query.AccentKey(p), query.Phrases[p].Accent, MaxAccents);
+            for (int p = 0; p < query.Phrases.Count; p++) Put(_accents, AccentKey(query, p, speech), query.Phrases[p].Accent, MaxAccents);
         }
         Changed();
     }
 
-    /// <summary>
-    /// The accent phrase <paramref name="phrase"/> of <paramref name="query"/> was reported with; a phrase not seen
-    /// before (one the editor split off, or retyped) is taken to have the accent it has now.
-    /// </summary>
-    internal int AccentOf(VoicevoxMoraQuery query, int phrase)
+    /// <summary>Remember that <paramref name="sentence"/> measures <paramref name="query"/>'s values (as /mora_data reports them).</summary>
+    internal void Heard(VoicevoxMoraQuery query, string sentence)
     {
-        string key = query.AccentKey(phrase);
+        bool changed;
+        lock (_gate) changed = Add(query, sentence);
+        if (changed) Changed();
+    }
+
+    private static string AccentKey(VoicevoxMoraQuery query, int phrase, string speech) => speech + "\u0002" + query.AccentKey(phrase);
+
+    /// <summary>
+    /// The accent phrase <paramref name="phrase"/> of <paramref name="query"/> was reported with in
+    /// <paramref name="speech"/>; a phrase not seen before (one the editor split off, or retyped) is taken to have the
+    /// accent it has now.
+    /// </summary>
+    internal int AccentOf(VoicevoxMoraQuery query, int phrase, string speech)
+    {
+        string key = AccentKey(query, phrase, speech);
         lock (_gate)
         {
             if (Use(_accents, key, out int accent)) return accent;
@@ -120,30 +179,40 @@ public sealed class VoicevoxReadings
     /// <summary>Write the file now (when it has changed).</summary>
     public void Save()
     {
-        string json;
-        lock (_gate)
+        // One write at a time, in the order of their snapshots: a later save never loses to an earlier one.
+        lock (_fileGate)
         {
-            _saving = false;
-            if (!_dirty || FilePath is null) return;
-            _dirty = false;
-            var o = new JsonObject
+            string json;
+            lock (_gate)
             {
-                ["sentences"] = new JsonObject(_sentences.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)kv.Value))),
-                ["segments"] = new JsonObject(_segments.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)kv.Value))),
-                ["accents"] = new JsonObject(_accents.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)kv.Value))),
-            };
-            json = o.ToJsonString();
-        }
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(FilePath))!);
-            string temp = FilePath + ".tmp";
-            File.WriteAllText(temp, json);
-            File.Move(temp, FilePath, overwrite: true);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            Console.WriteLine($"[voicevox] the readings could not be saved: {ex.Message}");
+                _saving = false;
+                if (!_dirty || FilePath is null) return;
+                _dirty = false;
+                var o = new JsonObject
+                {
+                    ["sentences"] = new JsonObject(_sentences.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)new JsonArray(kv.Value.Select(s => (JsonNode)new JsonObject
+                    {
+                        ["text"] = s.Text,
+                        ["values"] = new JsonArray(s.Values.Select(v => (JsonNode)v).ToArray()),
+                    }).ToArray())))),
+                    ["segments"] = new JsonObject(_segments.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)kv.Value))),
+                    ["accents"] = new JsonObject(_accents.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)kv.Value))),
+                };
+                json = o.ToJsonString();
+            }
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(FilePath))!);
+                string temp = FilePath + ".tmp";
+                File.WriteAllText(temp, json);
+                File.Move(temp, FilePath, overwrite: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Still to be written: by the next save.
+                lock (_gate) _dirty = true;
+                Console.WriteLine($"[voicevox] the readings could not be saved: {ex.Message}");
+            }
         }
     }
 }
@@ -293,6 +362,9 @@ internal sealed class VoicevoxMoraMode(Task<IPhonemeRecognizer?> recognizer, Voi
         return (result, texts);
     }
 
+    /// <summary>The most text units × morae <see cref="WordCuts"/> lines up (16 bytes each: 64 MB).</summary>
+    internal const long MaxWordCells = 4L << 20;
+
     /// <summary>
     /// Where the words of <paramref name="text"/> begin in <paramref name="heard"/> (mora indices, ascending, none at
     /// either end). A word begins where kanji, katakana or other letters follow hiragana (明日の｜会議は｜午後三時から｜
@@ -334,6 +406,8 @@ internal sealed class VoicevoxMoraMode(Task<IPhonemeRecognizer?> recognizer, Voi
         int u = units.Count, n = heard.Count;
         var cuts = new List<int>();
         if (u == 0 || n == 0 || !units.Skip(1).Any(x => x.WordStart)) return cuts;
+        // A piece too long to line up (thousands of characters without punctuation) is one phrase.
+        if ((long)(u + 1) * (n + 1) > MaxWordCells) return cuts;
 
         const double Missing = 1, Extra = 1, Different = 1, PerMora = 0.25, Silent = 2;
         bool Same((string? Consonant, string? Vowel, string? Alternative, int, bool) unit, DecodedMora m)
@@ -420,19 +494,28 @@ internal sealed class VoicevoxMoraMode(Task<IPhonemeRecognizer?> recognizer, Voi
         {
             done += weights[i - 1];
             double expected = total > 0 ? done / total : i / (double)k;
+            // The best previous cut before c (the first of equals), kept as c moves on: linear in the morae.
+            double earlier = double.NegativeInfinity;
+            int earliest = 0;
             for (int c = 0; c <= n; c++)
             {
+                double misplaced = Misplaced * Math.Abs(c / (double)n - expected);
                 best[i, c] = double.NegativeInfinity;
-                for (int p = 0; p <= c; p++)
+                // A silence counts once (two cuts at one place leave a piece with no morae).
+                if (!double.IsNegativeInfinity(earlier))
                 {
-                    if (double.IsNegativeInfinity(best[i - 1, p])) continue;
-                    // A silence counts once (two cuts at one place leave a piece with no morae).
-                    double v = best[i - 1, p] + (p == c ? 0 : silence[c]) - Misplaced * Math.Abs(c / (double)n - expected);
-                    if (v > best[i, c])
-                    {
-                        best[i, c] = v;
-                        from[i, c] = p;
-                    }
+                    best[i, c] = earlier + silence[c] - misplaced;
+                    from[i, c] = earliest;
+                }
+                if (best[i - 1, c] - misplaced > best[i, c])
+                {
+                    best[i, c] = best[i - 1, c] - misplaced;
+                    from[i, c] = c;
+                }
+                if (best[i - 1, c] > earlier)
+                {
+                    earlier = best[i - 1, c];
+                    earliest = c;
                 }
             }
         }

@@ -402,7 +402,10 @@ internal static class VoicevoxApi
             var (speech, failed) = await Kept(ctx, job);
             if (speech is null) return failed!;
             var (_, measured) = await Task.Run(() => VoicevoxMoraMode.Measure(speech, moras, recognizer));
-            return Results.Json(moras.WithValues(phrases, measured, lengths, pitch, i => moraMode.Readings.AccentOf(moras, i)));
+            var valued = moras.WithValues(phrases, measured, lengths, pitch, i => moraMode.Readings.AccentOf(moras, i, SpeechKey(job)));
+            // These values name the sentence too (say, of another style), among those of the same reading.
+            moraMode.Readings.Heard(VoicevoxMoraQuery.Parse(valued), job.Text);
+            return Results.Json(valued);
         }
         app.MapPost("/mora_data", (Delegate)((HttpContext ctx) => MoraData(ctx, true, true)));
         app.MapPost("/mora_length", (Delegate)((HttpContext ctx) => MoraData(ctx, true, false)));
@@ -428,7 +431,7 @@ internal static class VoicevoxApi
                 var final = VoicevoxMoraQuery.Parse(valued);
                 for (int i = 0; i < final.Phrases.Count; i++)
                     valued[i]!["accent"] = VoicevoxMoraQuery.EstimateAccent(final.Phrases[i].Moras.Select(m => m.Pitch).ToList());
-                moraMode.Readings.Remember(VoicevoxMoraQuery.Parse(valued), reading, segments);
+                moraMode.Readings.Remember(VoicevoxMoraQuery.Parse(valued), job.Text, segments, SpeechKey(job));
                 return valued;
             }), null);
         }
@@ -789,13 +792,19 @@ internal static class VoicevoxApi
             return (new MoraSpeech([.. audio], rate, joins), null);
         }
 
+        // What the speech of a job is: its text, said by which voice.
+        static string SpeechKey(RenderJob job)
+        {
+            var morph = job.Request?.Morph;
+            return string.Join("\n", job.Style.Id, job.Style.ModelId, job.Steps,
+                morph is null ? "" : $"{morph.Rate}|{string.Join(",", morph.RefWavs ?? [])}|{string.Join(",", morph.RefLatents ?? [])}|{morph.RefEmbed}",
+                job.Text);
+        }
+
         // Mora editing: the speech of the job's text, kept from /audio_query or /mora_data (or made and kept now).
         async Task<(MoraSpeech? Speech, IResult? Error)> Kept(HttpContext ctx, RenderJob job)
         {
-            var morph = job.Request?.Morph;
-            string key = string.Join("\n", job.Style.Id, job.Style.ModelId, job.Steps,
-                morph is null ? "" : $"{morph.Rate}|{string.Join(",", morph.RefWavs ?? [])}|{string.Join(",", morph.RefLatents ?? [])}|{morph.RefEmbed}",
-                job.Text);
+            string key = SpeechKey(job);
             for (int attempt = 0; ; attempt++)
             {
                 try
