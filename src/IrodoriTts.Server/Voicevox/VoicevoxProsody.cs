@@ -252,8 +252,9 @@ internal static class VoicevoxProsody
                 int earliest = Math.Max(0, lastFrame - (int)(0.1 * rate / f0.Hop));
                 while (lastFrame > earliest && log[lastFrame] == 0) lastFrame--;
                 if (log[lastFrame] == 0) continue;
-                // 0.15 s of the speech as it will be heard: at the model's pace, 0.15 × speedScale (then ÷ speedScale).
-                int frames = Math.Max(1, (int)Math.Round(UpspeakSeconds * s.SpeedScale * rate / f0.Hop));
+                // 0.15 s at the model's pace: the time stretch after this makes it 0.15 ÷ speedScale, as VOICEVOX's
+                // rise is (a mora of 0.15 s added before every length is ÷ speedScale).
+                int frames = Math.Max(1, (int)Math.Round(UpspeakSeconds * rate / f0.Hop));
                 for (int k = 0; k < frames && lastFrame - k >= 0; k++)
                 {
                     int f = lastFrame - k;

@@ -261,11 +261,13 @@ internal static class VoicevoxStartup
         // Only for TorchSharp on CUDA: with no NVIDIA GPU, or with WebGPU (ONNX), the model is not on CUDA and keeps
         // its own precision.
         bool onCuda = hasNvidia && !deviceByHand && s.GpuBackend is "auto" or "cuda";
-        if (s.GpuPrecision != "auto")
+        if (Args.EngineOption(opts, "model-precision", env) is not null)
         {
-            if (Args.EngineOption(opts, "model-precision", env) is not null) notes.Add("計算の精度は、起動オプションで指定されているため、設定を使いませんでした。");
-            else if (onCuda) opts["model-precision"] = [s.GpuPrecision];
+            if (s.GpuPrecision != "auto") notes.Add("計算の精度は、起動オプションで指定されているため、設定を使いませんでした。");
         }
+        // auto too: given nothing, the server runs fp32 on CUDA; "auto" is bf16 there (and the CPU's default if the
+        // model ends up on the CPU after all), as the settings page says.
+        else if (onCuda) opts["model-precision"] = [s.GpuPrecision];
         return notes;
     }
 }

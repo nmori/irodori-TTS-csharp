@@ -296,7 +296,26 @@ public class VoicevoxSettingsTests
 
         var auto = Opts("--voicevox", "--use_gpu");
         Assert.Empty(Apply(auto, new VoicevoxSettings(), useGpu: true, nvidia: true, webgpu: true));
-        Assert.Equal(2, auto.Count);  // nothing added
+        Assert.Equal(3, auto.Count);  // the GPU kind left to the server; only the precision (below) added
+    }
+
+    [Fact]
+    public void TheAutomaticPrecisionIsBf16OnCuda()
+    {
+        // The settings page's 自動（bf16）: given no precision, the server would run fp32 on CUDA.
+        var opts = Opts("--voicevox", "--use_gpu");
+        Assert.Empty(Apply(opts, new VoicevoxSettings(), useGpu: true, nvidia: true));
+        Assert.Equal("auto", Args.Str(opts, "model-precision"));
+        Assert.Equal("bf16", IrodoriTts.Hosting.TtsBackend.ModelPrecision(Args.Str(opts, "model-precision"), "cuda"));
+        Assert.Equal("fp32", IrodoriTts.Hosting.TtsBackend.ModelPrecision(null, "cuda"));
+
+        // A precision given by hand wins, without a note: the setting left it to the automatic choice.
+        var byHand = Opts("--voicevox", "--use_gpu", "--model-precision", "fp32");
+        Assert.Empty(Apply(byHand, new VoicevoxSettings(), useGpu: true, nvidia: true));
+        Assert.Equal("fp32", Args.Str(byHand, "model-precision"));
+        var byEnv = Opts("--voicevox", "--use_gpu");
+        Assert.Empty(Apply(byEnv, new VoicevoxSettings(), useGpu: true, nvidia: true, env: new() { ["IRODORI_MODEL_PRECISION"] = "fp32" }));
+        Assert.False(byEnv.ContainsKey("model-precision"));
     }
 
     [Fact]

@@ -608,6 +608,27 @@ public class VoicevoxApiTests
         Assert.Equal(off.Length, on.Length);
     }
 
+    [Theory]
+    [InlineData(1.0)]
+    [InlineData(2.0)]
+    [InlineData(0.5)]
+    public void InterrogativeUpspeak_Lasts015Seconds_DividedBySpeed(double speed)
+    {
+        // VOICEVOX adds the rise to the query's morae before every length is ÷ speedScale: 0.15 s ÷ speed is heard.
+        // Here the rise goes on before the time stretch, so it covers 0.15 s of the speech at the model's pace.
+        const int rate = 48000;
+        var tone = Enumerable.Range(0, rate).Select(i => (float)(0.5 * Math.Sin(2 * Math.PI * 220 * i / rate))).ToArray();
+        var output = VoicevoxProsody.Apply(tone, rate, [new VoicevoxPhrase(10, false, true)], [],
+            new VoicevoxProsodySettings { InterrogativeUpspeak = true, SpeedScale = speed });
+        Assert.InRange(output.Length, rate / speed - 2, rate / speed + 2);
+        // The frames raised by more than a tenth of the rise (+0.03 in ln F0): its last nine tenths (measured 0.31 s at
+        // speed 0.5, 0.14 s at 1, 0.06 s at 2; 0.19 / 0.14 / 0.13 s when it was 0.15 s as heard at every speed).
+        var f0 = IrodoriTts.Audio.Prosody.EstimateF0(output, rate);
+        double raised = f0.Hz.Count(h => h > 220 * Math.Exp(0.03)) * f0.Hop / (double)rate;
+        double expected = 0.9 * VoicevoxProsody.UpspeakSeconds / speed;
+        Assert.InRange(raised, expected * 0.8 - 0.01, expected * 1.2 + 0.01);
+    }
+
     [Fact]
     public async Task PauseLength_SetsThePauseBetweenSentences()
     {

@@ -45,6 +45,11 @@ public static class TimeStretch
         }
         if (at < mono.Length) all.Add(new StretchPiece(at, mono.Length, mono.Length - at));
         if (all.All(p => p.Length == p.End - p.Start) || mono.Length == 0) return mono;
+        if (all.Any(p => p.Length == 0 && p.End > p.Start))
+        {
+            (mono, all) = WithoutCuts(mono, sampleRate, all);
+            if (all.All(p => p.Length == p.End - p.Start)) return mono;
+        }
 
         var outStart = new long[all.Count + 1];
         for (int i = 0; i < all.Count; i++) outStart[i + 1] = outStart[i] + all[i].Length;
@@ -60,6 +65,54 @@ public static class TimeStretch
             return p.Length == 0 ? p.End : p.Start + (t - outStart[piece]) * (p.End - p.Start) / p.Length;
         }
         return Stretch(mono, sampleRate, outLength, SourceAt);
+    }
+
+    /// <summary>
+    /// <paramref name="mono"/> with the pieces said in no time taken out, and the other pieces placed on what is left.
+    /// WSOLA's frames and searches reach about a frame past where they are read, so a piece only skipped in the time
+    /// map would still be heard at its edges. Where a cut joins two pieces, their ends cross-fade (at most 5 ms, and
+    /// half of either piece), so that the join does not click; the boundary between them is the middle of the fade.
+    /// </summary>
+    private static (float[] Signal, List<StretchPiece> Pieces) WithoutCuts(float[] mono, int sampleRate, List<StretchPiece> all)
+    {
+        int maxFade = Math.Max(2, sampleRate / 200);
+        var work = new float[mono.Length];
+        var placed = new List<StretchPiece>();
+        int written = 0;
+        bool cut = false;
+        foreach (var p in all)
+        {
+            int length = p.End - p.Start;
+            if (p.Length == 0)
+            {
+                cut |= length > 0 && placed.Count > 0;
+                continue;
+            }
+            int fade = 0;
+            if (cut)
+            {
+                var before = placed[^1];
+                fade = Math.Min(maxFade, Math.Min((before.End - before.Start) / 2, length / 2));
+            }
+            int start = written - fade;
+            for (int i = 0; i < length; i++)
+            {
+                float v = mono[p.Start + i];
+                if (i < fade)
+                {
+                    float r = (i + 0.5f) / fade;
+                    work[start + i] = work[start + i] * (1 - r) + v * r;
+                }
+                else work[start + i] = v;
+            }
+            int boundary = start + fade / 2;
+            if (fade > 0) placed[^1] = placed[^1] with { End = boundary };
+            placed.Add(new StretchPiece(fade > 0 ? boundary : start, start + length, p.Length));
+            written = start + length;
+            cut = false;
+        }
+        Array.Resize(ref work, written);
+        return (work, placed);
     }
 
     /// <summary>
