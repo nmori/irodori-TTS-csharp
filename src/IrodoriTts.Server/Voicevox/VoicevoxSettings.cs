@@ -33,6 +33,14 @@ public sealed record VoicevoxSettings
 
     public bool MoraEditingOn => MoraEditing == "on";
 
+    /// <summary>
+    /// off / on: singing in the editor's song mode (see <see cref="VoicevoxSong"/>): the lyrics are said by the model
+    /// and fitted to the notes. Uses the phoneme recognizer too.
+    /// </summary>
+    public string Song { get; init; } = "off";
+
+    public bool SongOn => Song == "on";
+
     public static readonly string[] Qualities = ["fast", "standard", "quality"];
     public static readonly string[] GpuBackends = ["auto", "cuda", "webgpu"];
     public static readonly string[] GpuPrecisions = ["auto", "bf16", "fp32"];
@@ -53,7 +61,7 @@ public sealed record VoicevoxSettings
     public bool NeedsRestartFrom(VoicevoxSettings running) =>
         GpuBackend != running.GpuBackend || GpuPrecision != running.GpuPrecision || CpuV4Model != running.CpuV4Model
         // The editor reads the manifest (whether morae can be edited) when it starts the engine.
-        || MoraEditing != running.MoraEditing;
+        || MoraEditing != running.MoraEditing || Song != running.Song;
 
     public JsonObject ToJson() => new()
     {
@@ -62,6 +70,7 @@ public sealed record VoicevoxSettings
         ["gpu_precision"] = GpuPrecision,
         ["cpu_v4_model"] = CpuV4Model,
         ["mora_editing"] = MoraEditing,
+        ["song"] = Song,
     };
 
     /// <summary>
@@ -85,6 +94,7 @@ public sealed record VoicevoxSettings
             GpuPrecision = Pick(json, "gpu_precision", baseline.GpuPrecision, GpuPrecisions),
             CpuV4Model = Pick(json, "cpu_v4_model", baseline.CpuV4Model, CpuV4Models),
             MoraEditing = Pick(json, "mora_editing", baseline.MoraEditing, OnOff),
+            Song = Pick(json, "song", baseline.Song, OnOff),
         };
     }
 }

@@ -55,21 +55,21 @@ if (voicevox)
             return null;
         }
     });
-    // Editing morae (setting mora_editing): the phoneme recognizer (~120 MB, fetched once), and what the sentences
-    // read as, kept next to the settings.
-    if (voicevoxSettings.Running.MoraEditingOn)
+    // Editing morae (setting mora_editing) and singing (song): the phoneme recognizer (~120 MB, fetched once), and
+    // what the sentences read as, kept next to the settings.
+    if (voicevoxSettings.Running.MoraEditingOn || voicevoxSettings.Running.SongOn)
     {
         voicevoxPhonemes = Task.Run<IrodoriTts.Audio.IPhonemeRecognizer?>(async () =>
         {
             try
             {
                 var recognizer = await IrodoriTts.Onnx.PhonemeCtc.LoadAsync();
-                Console.WriteLine("[voicevox] mora editing on: the phoneme recognizer is ready");
+                Console.WriteLine("[voicevox] the phoneme recognizer is ready (mora editing / song)");
                 return recognizer;
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[voicevox] morae cannot be edited: the phoneme recognizer could not be loaded ({ex.GetBaseException().Message})");
+                Console.WriteLine($"[voicevox] morae cannot be edited nor songs sung: the phoneme recognizer could not be loaded ({ex.GetBaseException().Message})");
                 return null;
             }
         });

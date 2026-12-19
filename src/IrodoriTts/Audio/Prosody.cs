@@ -184,6 +184,87 @@ public static class Prosody
     }
 
     /// <summary>
+    /// TD-PSOLA with the timing changed as well: <paramref name="outLength"/> samples, the output at sample t made of
+    /// the input's pulses around sample <paramref name="sourceAt"/>(t) (asked in increasing t), spaced for the F0
+    /// <paramref name="targetHzAt"/>(t) (0: the input's own spacing) where the input is voiced. A held stretch repeats
+    /// a pitch period at a time, so a long sustain stays periodic; held unvoiced sound takes its pulses at random
+    /// within 10 ms (repeating one would buzz).
+    /// </summary>
+    public static float[] Resynthesize(float[] mono, F0Track f0, int outLength, Func<double, double> sourceAt, Func<double, double> targetHzAt)
+    {
+        if (outLength <= 0) return [];
+        int n = mono.Length;
+        if (n == 0) return new float[outLength];
+        var marks = PitchMarks(mono, f0);
+        var output = new double[outLength];
+        var weight = new double[outLength];
+        var random = new Random(20260101);
+        int jitter = f0.SampleRate / 100;
+        int Nearest(double s)
+        {
+            int i = marks.BinarySearch((int)Math.Round(s));
+            if (i >= 0) return i;
+            i = ~i;
+            if (i == 0) return 0;
+            if (i == marks.Count) return marks.Count - 1;
+            return s - marks[i - 1] <= marks[i] - s ? i - 1 : i;
+        }
+        // The pulse at mark k, weighted by amount, put at output sample `at`; its window reaches the neighbouring
+        // marks (the one side's spacing at the ends). Returns the spacing to the next mark.
+        int Add(int k, double amount, int at)
+        {
+            int m = marks[k];
+            int left = k > 0 ? m - marks[k - 1] : k + 1 < marks.Count ? marks[k + 1] - m : n;
+            int right = k + 1 < marks.Count ? marks[k + 1] - m : left;
+            left = Math.Max(1, left);
+            right = Math.Max(1, right);
+            for (int j = -left; j <= right; j++)
+            {
+                int src = m + j, dst = at + j;
+                if (src < 0 || src >= n || dst < 0 || dst >= outLength) continue;
+                double w = amount * (j <= 0 ? 0.5 * (1 + Math.Cos(Math.PI * j / left)) : 0.5 * (1 + Math.Cos(Math.PI * j / right)));
+                output[dst] += w * mono[src];
+                weight[dst] += w;
+            }
+            return right;
+        }
+        double t = 0;
+        int previous = -1;
+        while (t < outLength)
+        {
+            double s = Math.Clamp(sourceAt(t), 0, n - 1);
+            int k = Nearest(s);
+            int at = (int)Math.Round(t);
+            double source = f0.At(marks[k]), target = targetHzAt(t);
+            int spacing;
+            if (source > 0)
+            {
+                // Voiced: the two pulses either side of s, mixed by where s is between them (a held vowel changes
+                // smoothly instead of jumping from one period to the next).
+                int a = marks[k] <= s ? k : Math.Max(0, k - 1), b = Math.Min(marks.Count - 1, a + 1);
+                double w = b > a && f0.At(marks[b]) > 0 ? Math.Clamp((s - marks[a]) / (marks[b] - marks[a]), 0, 1) : 0;
+                spacing = Add(a, 1 - w, at);
+                if (w > 0) spacing = (int)Math.Round((1 - w) * spacing + w * Add(b, w, at));
+            }
+            else
+            {
+                if (k == previous)
+                {
+                    int lo = Nearest(s - jitter), hi = Nearest(s + jitter);
+                    if (hi > lo) k = random.Next(lo, hi + 1);
+                }
+                spacing = Add(k, 1, at);
+            }
+            previous = k;
+            double ratio = source > 0 && target > 0 ? Math.Clamp(target / source, 1 / MaxRatio, MaxRatio) : 1;
+            t += Math.Max(1, spacing / ratio);
+        }
+        var result = new float[outLength];
+        for (int i = 0; i < outLength; i++) result[i] = (float)(output[i] / Math.Max(1, weight[i]));
+        return result;
+    }
+
+    /// <summary>
     /// Analysis marks: in a voiced run, the strongest peak of its first period, then one period on at a time, each
     /// moved to the peak (of the run's polarity) within ±20 % of a period; elsewhere every 5 ms.
     /// </summary>

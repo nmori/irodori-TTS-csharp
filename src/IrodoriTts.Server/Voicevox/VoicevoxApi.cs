@@ -76,7 +76,7 @@ internal sealed record RenderJob
 }
 
 /// <summary>
-/// The part of the VOICEVOX ENGINE HTTP API that the VOICEVOX editor uses for talk (no singing), on top of the same
+/// The part of the VOICEVOX ENGINE HTTP API that the VOICEVOX editor uses for talk and, with the setting song on, singing, on top of the same
 /// engines and voices folder as /v1/audio/speech:
 /// <list type="bullet">
 /// <item>each voice of the voices folder is a speaker, and each served model one of its styles;</item>
@@ -87,7 +87,9 @@ internal sealed record RenderJob
 ///   outputSamplingRate and outputStereo;</item>
 /// <item>with the setting mora_editing on, the accent phrases carry the morae read from the speech, and the editor's
 ///   per-mora pitch and lengths are applied (see <see cref="VoicevoxMoraMode"/>); off, the model having no morae, the
-///   manifest says they cannot be adjusted, so the editor greys them out.</item>
+///   manifest says they cannot be adjusted, so the editor greys them out;</item>
+/// <item>with the setting song on, every speaker is also a singer: the score's lyrics are said, and the speech is fitted
+///   to the notes (see <see cref="VoicevoxSong"/>).</item>
 /// </list>
 /// </summary>
 internal static class VoicevoxApi
@@ -144,7 +146,9 @@ internal static class VoicevoxApi
 
         List<VoicevoxSpeaker> Speakers() => VoicevoxCatalog.Build(voices.List(out _), models().Select(m => m.Id).ToList());
 
-        VoicevoxStyle? FindStyle(int id) => Speakers().SelectMany(s => s.Styles).FirstOrDefault(s => s.Id == id);
+        VoicevoxStyle? FindStyle(int id) => Speakers().SelectMany(s => s.Styles.Concat(s.SingStyles)).FirstOrDefault(s => s.Id == id);
+
+        VoicevoxStyle? FindSinger(int id) => Speakers().SelectMany(s => s.SingStyles).FirstOrDefault(s => s.Id == id);
 
         ISpeechEngine? EngineOf(VoicevoxStyle style) => models().FirstOrDefault(m => m.Id == style.ModelId).Engine;
 
@@ -157,8 +161,12 @@ internal static class VoicevoxApi
         // links in the browser: both lead to the settings page, at the port VOICEVOX started the engine on.
         string settingsUrl = SettingsUrl(o.Host, o.Port);
         // Mora editing follows the setting the engine started with: the editor read the manifest then.
-        var moraMode = vv.Settings.Running.MoraEditingOn && vv.Phonemes is { } phonemes ? new VoicevoxMoraMode(phonemes, vv.Readings) : null;
-        var manifest = new Lazy<JsonObject>(() => VoicevoxManifest.Build(vv.LicenseDir, settingsUrl, moraMode is not null));
+        // Singing follows it too. Both keep the speech they synthesize (for the query and then for the synthesis).
+        var keeper = (vv.Settings.Running.MoraEditingOn || vv.Settings.Running.SongOn) && vv.Phonemes is { } phonemes
+            ? new VoicevoxMoraMode(phonemes, vv.Readings) : null;
+        var moraMode = vv.Settings.Running.MoraEditingOn ? keeper : null;
+        var songMode = vv.Settings.Running.SongOn ? keeper : null;
+        var manifest = new Lazy<JsonObject>(() => VoicevoxManifest.Build(vv.LicenseDir, settingsUrl, moraMode is not null, songMode is not null));
 
         MapSettings(app, o, vv, models);
 
@@ -167,16 +175,17 @@ internal static class VoicevoxApi
         app.MapGet("/engine_manifest", () => Results.Json(manifest.Value));
         app.MapGet("/supported_devices", () => Results.Json(vv.SupportedDevices()));
 
-        JsonObject SpeakerJson(VoicevoxSpeaker s) => new()
+        JsonObject SpeakerJson(VoicevoxSpeaker s, bool singer = false) => new()
         {
             ["name"] = s.Name,
             ["speaker_uuid"] = s.Uuid,
-            ["styles"] = new JsonArray(s.Styles.Select(st => (JsonNode)new JsonObject
+            ["styles"] = new JsonArray((singer ? s.SingStyles : s.Styles).Select(st => (JsonNode)new JsonObject
             {
                 ["name"] = st.Name,
                 ["id"] = st.Id,
                 // streaming_talk: the editor plays (and exports) through /streaming_synthesis; otherwise a talk style.
-                ["type"] = "streaming_talk",
+                // sing: the style both makes the singing's query (a singing teacher) and sings it.
+                ["type"] = singer ? "sing" : "streaming_talk",
             }).ToArray()),
             ["version"] = vv.EngineVersion,
             // Any two styles of the same model morph (see /morphable_targets).
@@ -195,13 +204,13 @@ internal static class VoicevoxApi
             if (speaker is null) return Detail(404, $"該当する話者が見つかりません: {uuid}");
             string format = r.Query["resource_format"].ToString();
             if (format is not ("" or "base64" or "url")) return Detail(422, "resource_format は base64 か url を指定してください。");
-            return Results.Json(SpeakerInfoJson(speaker, format == "url" ? ResourceBase(r) : null));
+            return Results.Json(SpeakerInfoJson(speaker, format == "url" ? ResourceBase(r) : null, speaker.Styles));
         });
 
         static string ResourceBase(HttpRequest r) => $"{r.Scheme}://{r.Host}/_resources/";
 
         // The pictures and samples in base64, or with resourceBase as URLs under it.
-        JsonObject SpeakerInfoJson(VoicevoxSpeaker speaker, string? resourceBase)
+        JsonObject SpeakerInfoJson(VoicevoxSpeaker speaker, string? resourceBase, IReadOnlyList<VoicevoxStyle> styles)
         {
             string picture = resourceBase is not null ? resourceBase + resources.AddPicture(o.VoicesDir, speaker.Voice) : Convert.ToBase64String(Picture(o.VoicesDir, speaker.Voice));
             var samples = new JsonArray((resourceBase is not null ? resources.AddSamples(speaker.Voice).Select(h => resourceBase + h) : VoiceSamples(speaker.Voice))
@@ -210,7 +219,7 @@ internal static class VoicevoxApi
             {
                 ["policy"] = Policy(speaker.Voice),
                 ["portrait"] = picture,
-                ["style_infos"] = new JsonArray(speaker.Styles.Select(st => (JsonNode)new JsonObject
+                ["style_infos"] = new JsonArray(styles.Select(st => (JsonNode)new JsonObject
                 {
                     ["id"] = st.Id,
                     ["icon"] = picture,
@@ -227,8 +236,20 @@ internal static class VoicevoxApi
             return Results.File(res.Bytes, res.ContentType);
         });
 
-        // Singing is not supported (manifest: sing = false); an empty list keeps clients that ask anyway working.
-        app.MapGet("/singers", () => Results.Json(new JsonArray()));
+        // Singing (setting song; manifest: sing): every speaker is a singer too, with a singing style per model. Off,
+        // an empty list keeps clients that ask anyway working.
+        app.MapGet("/singers", () => Results.Json(songMode is null ? new JsonArray()
+            : new JsonArray(Speakers().Select(s => (JsonNode)SpeakerJson(s, singer: true)).ToArray())));
+        app.MapGet("/singer_info", (HttpRequest r) =>
+        {
+            string uuid = r.Query["speaker_uuid"].ToString();
+            var speaker = songMode is null ? null : Speakers().FirstOrDefault(s => s.Uuid.Equals(uuid, StringComparison.OrdinalIgnoreCase));
+            if (speaker is null) return Detail(404, $"該当する歌手が見つかりません: {uuid}");
+            string format = r.Query["resource_format"].ToString();
+            if (format is not ("" or "base64" or "url")) return Detail(422, "resource_format は base64 か url を指定してください。");
+            return Results.Json(SpeakerInfoJson(speaker, format == "url" ? ResourceBase(r) : null, speaker.SingStyles));
+        });
+        MapSong();
 
         // A model loads (and on first use downloads) when a style of it is initialized or first synthesized.
         app.MapPost("/initialize_speaker", async (HttpRequest r) =>
@@ -449,7 +470,7 @@ internal static class VoicevoxApi
                     ["speakers"] = new JsonArray(speakers.Where(s => ids.Contains(s.Voice.Id)).Select(s => (JsonNode)new JsonObject
                     {
                         ["speaker"] = SpeakerJson(s),
-                        ["speaker_info"] = SpeakerInfoJson(s, ResourceBase(r)),
+                        ["speaker_info"] = SpeakerInfoJson(s, ResourceBase(r), s.Styles),
                     }).ToArray()),
                     ["uninstallable"] = true,
                 };
@@ -727,7 +748,7 @@ internal static class VoicevoxApi
             {
                 try
                 {
-                    return (await moraMode!.SpeechAsync(key, async () =>
+                    return (await keeper!.SpeechAsync(key, async () =>
                     {
                         var (speech, error) = await Raw(ctx, job);
                         return speech ?? throw new RenderFailed(error!);
@@ -818,6 +839,180 @@ internal static class VoicevoxApi
             o.Log($"[voicevox] style={job.Style.Id} ({job.Style.Voice.Id} / {job.Style.ModelId}) chars={job.Text.Length} " +
                   $"steps={job.Steps} audio={speech.Length / (double)rate:F2}s took={job.Clock.Elapsed.TotalSeconds:F2}s");
             return (mono, null);
+        }
+
+        // Singing (see VoicevoxSong): the query from the score, its pitch and volume again after the editor moved the
+        // phonemes, and the synthesis of a query.
+        void MapSong()
+        {
+            async Task<JsonNode?> Body(HttpRequest r)
+            {
+                try
+                {
+                    return await JsonNode.ParseAsync(r.Body);
+                }
+                catch (System.Text.Json.JsonException)
+                {
+                    return null;
+                }
+            }
+
+            // The lyrics said in the singer's voice (kept), and where their morae are in it.
+            async Task<(MoraSpeech? Speech, SegmentSpan[] Spans, IResult? Error)> Said(HttpContext ctx, VoicevoxStyle style, string text, List<SegmentTarget> segments)
+            {
+                if (await keeper!.RecognizerAsync() is not { } recognizer) return (null, [], Detail(503, "音素認識のモデルを読み込めていません。"));
+                var (job, error) = await Plan(ctx, style, new JsonObject(), text);
+                if (job is null) return (null, [], error);
+                var (speech, failed) = await Kept(ctx, job);
+                if (speech is null) return (null, [], failed);
+                var spans = await Task.Run(() => MoraAlignment.Align(speech.Lattice(recognizer), speech.Audio, speech.Rate, segments));
+                return (speech, spans, null);
+            }
+
+            app.MapPost("/sing_frame_audio_query", async (HttpContext ctx) =>
+            {
+                if (songMode is null || StyleIdOf(ctx.Request) is not int id || FindSinger(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
+                List<SongNote> notes;
+                List<SongPhoneme> phonemes;
+                try
+                {
+                    notes = VoicevoxSong.ParseScore(await Body(ctx.Request));
+                    phonemes = VoicevoxSong.Phonemes(notes, new int[notes.Count]);
+                }
+                catch (ArgumentException ex)
+                {
+                    return Detail(422, ex.Message);
+                }
+                // Each consonant as long as the singer says it.
+                var lyrics = VoicevoxSong.Lyrics(phonemes);
+                if (lyrics.Text.Length > 0)
+                {
+                    var (speech, spans, error) = await Said(ctx, style, lyrics.Text, lyrics.Segments);
+                    if (speech is null) return error!;
+                    var flat = VoicevoxSong.Spans(spans, lyrics, speech.Rate);
+                    var moras = lyrics.Moras;
+                    var consonants = new int[notes.Count];
+                    for (int m = 0; m < moras.Count && m < flat.Count; m++)
+                    {
+                        if (moras[m].Consonant < 0) continue;
+                        consonants[phonemes[moras[m].Consonant].Note] = (int)Math.Round((flat[m].VowelStart - flat[m].Start) / (double)speech.Rate * VoicevoxSong.FrameRate);
+                    }
+                    phonemes = VoicevoxSong.Phonemes(notes, consonants);
+                }
+                return Results.Json(new JsonObject
+                {
+                    ["f0"] = new JsonArray(VoicevoxSong.F0(notes, phonemes).Select(v => (JsonNode)v).ToArray()),
+                    ["volume"] = new JsonArray(VoicevoxSong.Volume(phonemes).Select(v => (JsonNode)v).ToArray()),
+                    ["phonemes"] = PhonemesJson(phonemes, notes),
+                    ["volumeScale"] = 1.0,
+                    ["outputSamplingRate"] = SampleRate,
+                    ["outputStereo"] = false,
+                });
+            });
+
+            static JsonArray PhonemesJson(IReadOnlyList<SongPhoneme> phonemes, IReadOnlyList<SongNote> notes) =>
+                new(phonemes.Select(p => (JsonNode)new JsonObject
+                {
+                    ["phoneme"] = p.Phoneme,
+                    ["frame_length"] = p.Frames,
+                    ["note_id"] = notes[p.Note].Id?.DeepClone(),
+                }).ToArray());
+
+            // The pitch or the volume for the query's phonemes as they are now (the editor moved them).
+            async Task<IResult> Again(HttpContext ctx, bool pitch)
+            {
+                if (songMode is null || StyleIdOf(ctx.Request) is not int id || FindSinger(id) is null) return Detail(404, "該当するスタイルが見つかりません。");
+                try
+                {
+                    var body = await Body(ctx.Request);
+                    var notes = VoicevoxSong.ParseScore(body?["score"]);
+                    var phonemes = VoicevoxSong.PhonemesOf(body?["frame_audio_query"]?["phonemes"], notes);
+                    var values = pitch ? VoicevoxSong.F0(notes, phonemes) : VoicevoxSong.Volume(phonemes);
+                    return Results.Json(new JsonArray(values.Select(v => (JsonNode)v).ToArray()));
+                }
+                catch (ArgumentException ex)
+                {
+                    return Detail(422, ex.Message);
+                }
+            }
+            app.MapPost("/sing_frame_f0", (Delegate)((HttpContext ctx) => Again(ctx, true)));
+            app.MapPost("/sing_frame_volume", (Delegate)((HttpContext ctx) => Again(ctx, false)));
+
+            app.MapPost("/frame_synthesis", async (HttpContext ctx) =>
+            {
+                if (songMode is null || StyleIdOf(ctx.Request) is not int id || FindSinger(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                var query = await Body(ctx.Request) as JsonObject;
+                if (query is null) return Detail(422, "FrameAudioQuery を JSON で送ってください。");
+                List<SongPhoneme> phonemes;
+                double[] f0, volume;
+                try
+                {
+                    phonemes = VoicevoxSong.ParsePhonemes(query["phonemes"]);
+                    int frames = phonemes.Sum(p => p.Frames);
+                    f0 = Numbers(query["f0"], "f0");
+                    volume = Numbers(query["volume"], "volume");
+                    if (f0.Length != frames || volume.Length != frames) throw new ArgumentException($"f0 と volume は音素の長さの合計（{frames} フレーム）と同じ数にしてください。");
+                }
+                catch (ArgumentException ex)
+                {
+                    return Detail(422, ex.Message);
+                }
+                double scale = query["volumeScale"] is JsonValue sv && sv.TryGetValue<double>(out var s) ? s : 1;
+                double rateValue = query["outputSamplingRate"] is JsonValue rv && rv.TryGetValue<double>(out var rd) ? rd : SampleRate;
+                bool stereo = query["outputStereo"] is JsonValue ov && ov.TryGetValue<bool>(out var st) && st;
+                if (!double.IsFinite(scale) || scale < 0) return Detail(422, "volumeScale には 0 以上の数を指定してください。");
+                if (rateValue != Math.Floor(rateValue) || !OutputSampleRates.Contains((int)Math.Clamp(rateValue, 0, int.MaxValue)))
+                    return Detail(422, $"outputSamplingRate {rateValue.ToString(CultureInfo.InvariantCulture)} には対応していません（{string.Join(" / ", OutputSampleRates)} Hz）。");
+                int outRate = (int)rateValue;
+
+                var lyrics = VoicevoxSong.Lyrics(phonemes);
+                string text = lyrics.Text;
+                float[] mono;
+                int rate = SampleRate;
+                if (text.Length == 0)
+                {
+                    mono = new float[(int)Math.Round(phonemes.Sum(p => p.Frames) * rate / VoicevoxSong.FrameRate)];
+                }
+                else
+                {
+                    var (speech, segmentSpans, error) = await Said(ctx, style, text, lyrics.Segments);
+                    if (speech is null) return error!;
+                    rate = speech.Rate;
+                    var spans = VoicevoxSong.Spans(segmentSpans, lyrics, rate);
+                    mono = await Task.Run(() => VoicevoxSong.Render(speech.Audio, speech.Rate, speech.F0, spans, phonemes, lyrics.Moras, f0, volume));
+                }
+                for (int i = 0; i < mono.Length; i++) mono[i] = (float)(mono[i] * scale);
+                if (outRate != rate)
+                {
+                    int length = (int)Math.Round(phonemes.Sum(p => p.Frames) * outRate / VoicevoxSong.FrameRate);
+                    mono = AudioDsp.Resample(mono, rate, outRate);
+                    if (mono.Length != length) Array.Resize(ref mono, length);
+                }
+                o.Log($"[voicevox] sing style={style.Id} ({style.Voice.Id} / {style.ModelId}) lyrics={text} audio={mono.Length / (double)outRate:F2}s took={clock.Elapsed.TotalSeconds:F2}s");
+                return Results.File(Wav(stereo ? [mono, mono] : [mono], outRate), "audio/wav");
+            });
+
+            static double[] Numbers(JsonNode? node, string name)
+            {
+                if (node is not JsonArray array) throw new ArgumentException($"{name} を数の配列で送ってください。");
+                var values = new double[array.Count];
+                for (int i = 0; i < values.Length; i++)
+                {
+                    if (array[i] is not JsonValue v || !v.TryGetValue<double>(out values[i]) && !TryNumber(v, out values[i]) || !double.IsFinite(values[i]))
+                        throw new ArgumentException($"{name} を数の配列で送ってください。");
+                }
+                return values;
+            }
+
+            static bool TryNumber(JsonValue v, out double value)
+            {
+                if (v.TryGetValue<int>(out int i)) { value = i; return true; }
+                if (v.TryGetValue<long>(out long l)) { value = l; return true; }
+                if (v.TryGetValue<float>(out float f)) { value = f; return true; }
+                value = 0;
+                return false;
+            }
         }
 
         // POST /streaming_synthesis (manifest: streaming_synthesis; the styles are streaming_talk): the WAV of

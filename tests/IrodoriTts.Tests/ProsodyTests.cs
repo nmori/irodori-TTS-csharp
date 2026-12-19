@@ -68,6 +68,27 @@ public class ProsodyTests
         Assert.InRange(Rms(y) / Rms(x), 0.7, 1.3);
     }
 
+    [Theory]
+    [InlineData(4.0, 300.0)]
+    [InlineData(10.0, 150.0)]
+    public void Resynthesize_HoldsAndMovesThePitch_InOnePass(double stretch, double targetHz)
+    {
+        // A sung note from 0.3 s of speech-like tone: held `stretch` times as long, at targetHz throughout.
+        var x = Voice(0.3, 200, 210);
+        var track = Prosody.EstimateF0(x, Rate);
+        int outLength = (int)(x.Length * stretch);
+        var y = Prosody.Resynthesize(x, track, outLength, t => t / stretch, _ => targetHz);
+        Assert.Equal(outLength, y.Length);
+        var after = Prosody.EstimateF0(y, Rate);
+        int frames = after.Hz.Length;
+        Assert.InRange(MedianVoiced(after, frames / 10, frames * 9 / 10), targetHz * 0.97, targetHz * 1.03);
+        // Voiced and about as loud all through the hold (no gaps, no noise).
+        Assert.True(after.Hz[(frames / 10)..(frames * 9 / 10)].Count(h => h > 0) > 0.95 * (frames * 8 / 10));
+        double Rms(IEnumerable<float> s) => Math.Sqrt(s.Average(v => (double)v * v));
+        double whole = Rms(y.Skip(outLength / 10).Take(outLength * 8 / 10));
+        for (int k = 1; k < 9; k++) Assert.InRange(Rms(y.Skip(k * outLength / 10).Take(outLength / 10)) / whole, 0.8, 1.2);
+    }
+
     [Fact]
     public void FindSilences_FindsTheGapsBetweenPhrases_NotTheEnds()
     {

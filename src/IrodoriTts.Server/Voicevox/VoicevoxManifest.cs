@@ -36,9 +36,10 @@ internal static class VoicevoxManifest
     /// GET /engine_manifest: the packaged manifest with its files read in and the features as booleans. With
     /// <paramref name="settingsUrl"/>, the engine's URL is the settings page, and the terms start with a link to it
     /// (the editor has no menu item for an engine's settings; it opens both links in the browser). With
-    /// <paramref name="moraEditing"/>, the morae's pitch and lengths can be adjusted.
+    /// <paramref name="moraEditing"/>, the morae's pitch and lengths can be adjusted; with <paramref name="song"/>, the
+    /// engine sings (the editor asks /singers then).
     /// </summary>
-    public static JsonObject Build(string licenseDir, string? settingsUrl = null, bool moraEditing = false)
+    public static JsonObject Build(string licenseDir, string? settingsUrl = null, bool moraEditing = false, bool song = false)
     {
         var m = Packaged();
         var features = new JsonObject();
@@ -51,6 +52,7 @@ internal static class VoicevoxManifest
             features["adjust_mora_pitch"] = true;
             features["adjust_phoneme_length"] = true;
         }
+        if (song) features["sing"] = true;
         return new JsonObject
         {
             ["manifest_version"] = m["manifest_version"]!.DeepClone(),

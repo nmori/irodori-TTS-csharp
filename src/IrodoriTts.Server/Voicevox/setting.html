@@ -105,10 +105,20 @@
     </fieldset>
   </section>
 
+  <section>
+    <h2>ソング（試験的） <span class="tag">再起動で反映</span></h2>
+    <p class="hint">エディタのソングで歌わせます。Irodori-TTS は歌えないので、歌詞を一度読み上げて、その音声を音符の長さと高さに合わせて加工します（読み上げた声を歌に直すので、本物の歌声にはなりません）。</p>
+    <fieldset id="song">
+      <legend>ソング</legend>
+      <label class="choice"><input type="radio" name="song" value="off"><span>使わない<span class="sub">ソングに Irodori-TTS の歌手は出ません</span></span></label>
+      <label class="choice"><input type="radio" name="song" value="on"><span>使う<span class="sub">ソングに各キャラクターが歌手として出ます。初回に音素認識のモデル（約 120 MB）を取得します。長くのばす音や、話し声から離れた高さは、音が荒くなります</span></span></label>
+    </fieldset>
+  </section>
+
   <div id="saved"></div>
 </main>
 <script>
-const keys = ["quality", "gpu_backend", "gpu_precision", "cpu_v4_model", "mora_editing"];
+const keys = ["quality", "gpu_backend", "gpu_precision", "cpu_v4_model", "mora_editing", "song"];
 const $ = id => document.getElementById(id);
 const modeName = useGpu => useGpu ? "GPU モード" : "CPU モード";
 
