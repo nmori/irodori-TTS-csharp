@@ -150,6 +150,19 @@ internal static class VoicevoxApi
     {
         static IResult Detail(int status, string message) => Results.Json(new JsonObject { ["detail"] = message }, statusCode: status);
 
+        // The request's JSON, or null when it is not JSON (answered as a body of the wrong shape: 422).
+        static async Task<JsonNode?> JsonBody(Stream body)
+        {
+            try
+            {
+                return await JsonNode.ParseAsync(body);
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                return null;
+            }
+        }
+
         List<VoicevoxSpeaker> Speakers() => VoicevoxCatalog.Build(voices.List(out _), models().Select(m => m.Id).ToList());
 
         VoicevoxStyle? FindStyle(int id) => Speakers().SelectMany(s => s.Styles.Concat(s.SingStyles)).FirstOrDefault(s => s.Id == id);
@@ -450,7 +463,7 @@ internal static class VoicevoxApi
         app.MapPost("/multi_synthesis", async (HttpContext ctx) =>
         {
             if (StyleIdOf(ctx.Request) is not int id || FindStyle(id) is not { } style) return Detail(404, "該当するスタイルが見つかりません。");
-            if (await JsonNode.ParseAsync(ctx.Request.Body) is not JsonArray queries) return Detail(422, "AudioQuery のリストを送ってください。");
+            if (await JsonBody(ctx.Request.Body) is not JsonArray queries) return Detail(422, "AudioQuery のリストを送ってください。");
             if (queries.Count > MaxMultiSynthesis) return Detail(422, $"一度に合成できる AudioQuery は {MaxMultiSynthesis} 個までです。");
             using var zip = new MemoryStream();
             using (var archive = new ZipArchive(zip, ZipArchiveMode.Create, leaveOpen: true))
@@ -470,7 +483,7 @@ internal static class VoicevoxApi
 
         app.MapPost("/connect_waves", async (HttpRequest r) =>
         {
-            if (await JsonNode.ParseAsync(r.Body) is not JsonArray waves || waves.Count == 0) return Detail(422, "WAV (base64) のリストを送ってください。");
+            if (await JsonBody(r.Body) is not JsonArray waves || waves.Count == 0) return Detail(422, "WAV (base64) のリストを送ってください。");
             AudioData? first = null;
             var channels = new List<List<float>>();
             foreach (var node in waves)
@@ -585,7 +598,7 @@ internal static class VoicevoxApi
         // conditions are blended inside the model (see SpeakerMorph), so styles of different models cannot.
         app.MapPost("/morphable_targets", async (HttpRequest r) =>
         {
-            if (await JsonNode.ParseAsync(r.Body) is not JsonArray ids) return Detail(422, "スタイル ID のリストを送ってください。");
+            if (await JsonBody(r.Body) is not JsonArray ids) return Detail(422, "スタイル ID のリストを送ってください。");
             var all = Speakers().SelectMany(s => s.Styles).ToList();
             var answer = new JsonArray();
             foreach (var node in ids)
@@ -798,12 +811,22 @@ internal static class VoicevoxApi
             return (new MoraSpeech([.. audio], rate, joins), null);
         }
 
-        // What the speech of a job is: its text, said by which voice.
+        // What the speech of a job is: its text, said by which voice. The voice is its reference files as they are now
+        // (path, size and time written): a voice replaced under the same id (an upload, a library's new version) keeps
+        // its style id but says the text anew.
         static string SpeechKey(RenderJob job)
         {
-            var morph = job.Request?.Morph;
+            static string Files(IEnumerable<string?>? paths) => string.Join(",", (paths ?? []).OfType<string>().Select(p =>
+            {
+                var f = new FileInfo(p);
+                return f.Exists ? $"{f.FullName}:{f.Length}:{f.LastWriteTimeUtc.Ticks}" : p;
+            }));
+            static string Refs(IList<string>? wavs, IList<string>? latents, string? embed) => $"{Files(wavs)}|{Files(latents)}|{Files([embed])}";
+            var req = job.Request;
+            var morph = req?.Morph;
             return string.Join("\n", job.Style.Id, job.Style.ModelId, job.Steps,
-                morph is null ? "" : $"{morph.Rate}|{string.Join(",", morph.RefWavs ?? [])}|{string.Join(",", morph.RefLatents ?? [])}|{morph.RefEmbed}",
+                req is null ? "" : Refs(req.RefWavs, req.RefLatents, req.RefEmbed),
+                morph is null ? "" : $"{morph.Rate.ToString(CultureInfo.InvariantCulture)}|{Refs(morph.RefWavs, morph.RefLatents, morph.RefEmbed)}",
                 job.Text);
         }
 

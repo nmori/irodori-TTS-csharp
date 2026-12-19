@@ -125,6 +125,40 @@ public class VoicevoxMoraTests
     }
 
     [Fact]
+    public async Task ReplacedVoice_SaysTheSentenceAgain()
+    {
+        await using var s = await Start(Konnichiwa());
+        int style = await Style(s);
+        await AudioQuery(s, "今日は", style);
+        Assert.Single(s.Engine.Requests);
+
+        // The same voice id (so the same style id), another reference clip.
+        TestServer.WriteWav(Path.Combine(s.VoicesDir, "alice.wav"), seconds: 0.3);
+        Assert.Equal(style, await Style(s));
+        var query = await AudioQuery(s, "今日は", style);
+        Assert.Equal(2, s.Engine.Requests.Count);
+        // The synthesis plays the new voice's speech, kept for that query.
+        await Synthesis(s, query, style);
+        Assert.Equal(2, s.Engine.Requests.Count);
+
+        // Morphed toward a voice that is replaced too.
+        TestServer.WriteWav(Path.Combine(s.VoicesDir, "bob.wav"));
+        var speakers = JsonNode.Parse(await s.Client.GetStringAsync("/speakers"))!.AsArray();
+        int bob = (int)speakers.First(x => (string)x!["name"]! == "bob")!["styles"]!.AsArray().First(x => (string)x!["name"]! == "v4")!["id"]!;
+        async Task Morph()
+        {
+            var r = await s.PostJsonAsync($"/synthesis_morphing?base_speaker={style}&target_speaker={bob}&morph_rate=0.5", query.ToJsonString());
+            Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        }
+        await Morph();
+        await Morph();
+        Assert.Equal(3, s.Engine.Requests.Count);
+        TestServer.WriteWav(Path.Combine(s.VoicesDir, "bob.wav"), seconds: 0.3);
+        await Morph();
+        Assert.Equal(4, s.Engine.Requests.Count);
+    }
+
+    [Fact]
     public async Task AudioQuery_MakesAPhrasePerWord()
     {
         // 山に行きましょう heard as ヤマニーキマショー: the い of 行き is a long ニー.

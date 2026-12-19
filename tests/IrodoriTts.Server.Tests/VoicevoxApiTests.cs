@@ -288,6 +288,19 @@ public class VoicevoxApiTests
         Assert.True(JsonNode.Parse(await s.Client.GetStringAsync($"/is_initialized_speaker?speaker={style}"))!.GetValue<bool>());
     }
 
+    [Theory]
+    [InlineData("/multi_synthesis?speaker={0}")]
+    [InlineData("/connect_waves")]
+    [InlineData("/morphable_targets")]
+    public async Task ListEndpoints_AnswerMalformedJsonWith422(string path)
+    {
+        await using var s = await Start();
+        int style = await StyleId(s, "alice", "v4");
+        var r = await s.PostJsonAsync(string.Format(System.Globalization.CultureInfo.InvariantCulture, path, style), "[1, ");
+        Assert.Equal((HttpStatusCode)422, r.StatusCode);
+        Assert.NotNull(JsonNode.Parse(await r.Content.ReadAsStringAsync())!["detail"]);
+    }
+
     [Fact]
     public async Task ConnectWaves_RefusesUnrelatedSampleRates()
     {
