@@ -216,34 +216,30 @@ internal static class VoicevoxProsody
     }
 
     /// <summary>
-    /// The pitch settings on <paramref name="audio"/>: <paramref name="moraDeltas"/> (log F0 added over sample ranges:
-    /// the editor's per-mora pitch) first, then the question rise before each of <paramref name="questionEnds"/>,
+    /// The pitch settings on <paramref name="audio"/>: <paramref name="moraDeltas"/> (log F0 added, held from sample
+    /// From to sample To and going in a straight line from one such stretch to the next: the editor's per-mora pitch) first, then the question rise before each of <paramref name="questionEnds"/>,
     /// pitchScale and intonationScale, as VOICEVOX applies them to the morae's pitch.
     /// </summary>
     private static float[] ApplyPitch(float[] audio, int rate, IReadOnlyList<int> questionEnds, VoicevoxProsodySettings s,
-        IReadOnlyList<(int Start, int End, double Delta)>? moraDeltas = null)
+        IReadOnlyList<(int From, int To, double Delta)>? moraDeltas = null)
     {
         var f0 = Prosody.EstimateF0(audio, rate);
         var log = f0.Hz.Select(h => h > 0 ? Math.Log(h) : 0).ToArray();
         if (!log.Any(v => v > 0)) return audio;
 
-        if (moraDeltas is { Count: > 0 })
+        if (moraDeltas is { Count: > 0 } && moraDeltas.Any(d => d.Delta != 0))
         {
-            // Each mora's change over its frames, eased over 50 ms where it meets its neighbours'.
-            var delta = new double[log.Length];
-            foreach (var (start, end, d) in moraDeltas)
-            {
-                for (int f = Math.Max(0, (int)Math.Ceiling(start / (double)f0.Hop)); f < log.Length && f * f0.Hop < end; f++) delta[f] = d;
-            }
-            var eased = new double[log.Length];
+            var knots = moraDeltas.SelectMany(d => new[] { (At: (double)d.From, d.Delta), (At: (double)d.To, d.Delta) }).ToList();
+            int k = 0;
             for (int f = 0; f < log.Length; f++)
             {
-                double sum = 0;
-                int n = 0;
-                for (int k = Math.Max(0, f - 2); k <= Math.Min(log.Length - 1, f + 2); k++, n++) sum += delta[k];
-                eased[f] = sum / n;
+                double t = f * (double)f0.Hop;
+                while (k + 1 < knots.Count && knots[k + 1].At <= t) k++;
+                double delta = t <= knots[0].At ? knots[0].Delta
+                    : k + 1 >= knots.Count ? knots[^1].Delta
+                    : knots[k].Delta + (knots[k + 1].Delta - knots[k].Delta) * (t - knots[k].At) / Math.Max(1, knots[k + 1].At - knots[k].At);
+                if (log[f] > 0) log[f] = Math.Max(Math.Log(Prosody.MinF0), log[f] + delta);
             }
-            for (int f = 0; f < log.Length; f++) if (log[f] > 0) log[f] = Math.Max(Math.Log(Prosody.MinF0), log[f] + eased[f]);
         }
 
         // Question rise: over the phrase's last voiced 0.15 s (at the speech's pace), up to + 0.3 at its end.
@@ -339,17 +335,20 @@ internal static class VoicevoxProsody
         if (audio.Length == 0) return audio;
         var spans = e.Spans;
 
-        // Pitch.
+        // Pitch: each mora's change held over the middle half of its vowel, in a straight line from one to the next
+        // (a step from mora to mora would jump the pitch: PSOLA then leaves a click and a rough stretch).
         var deltas = new List<(int, int, double)>();
         for (int g = 0; g < spans.Length; g++)
         {
             for (int m = 0; m < spans[g].Moras.Length; m++)
             {
-                if (e.PitchDelta[g][m] != 0) deltas.Add((spans[g].Moras[m].Start, spans[g].Moras[m].End, e.PitchDelta[g][m]));
+                var span = spans[g].Moras[m];
+                int quarter = (span.End - span.VowelStart) / 4;
+                deltas.Add((span.VowelStart + quarter, span.End - quarter, e.PitchDelta[g][m]));
             }
         }
         var questions = e.QuestionEnds;
-        if (deltas.Count > 0 || s.PitchScale != 0 || s.IntonationScale != 1 || (s.InterrogativeUpspeak && questions.Count > 0))
+        if (deltas.Any(d => d.Item3 != 0) || s.PitchScale != 0 || s.IntonationScale != 1 || (s.InterrogativeUpspeak && questions.Count > 0))
             audio = ApplyPitch(audio, rate, questions, s, deltas);
 
         // Pauses.

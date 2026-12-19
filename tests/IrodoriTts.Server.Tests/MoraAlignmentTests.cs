@@ -258,6 +258,20 @@ public class MoraAlignmentTests
         Assert.False(query.Edits(baseline, spans).Any);
     }
 
+    private static List<DecodedMora> Heard(string kana) =>
+        VoicevoxMoras.Split(kana)!.Select((m, i) => new DecodedMora(m.Consonant, m.Vowel, 10 * i, 10 * i + 5)).ToList();
+
+    [Theory]
+    [InlineData("明日の会議は午後三時から始まります。", "アシタノカイギワゴゴサンジカラハジマリマス", new[] { 4, 8, 15 })]
+    // Read wrong in places (キョー → ジョー, サンポ → サンコ): the kana around still place the words.
+    [InlineData("今日は散歩に行きましょう", "ジョーワサンコニイキマショー", new[] { 3, 7 })]
+    [InlineData("ゲームをプレイする", "ゲーム オ プレイスル", new[] { 4 })]
+    [InlineData("それならまたこんどにしましょう", "ソレナラマタコンドニシマショー", new int[0])]   // all hiragana: one phrase
+    public void Words_BeginWhereLettersFollowHiragana(string text, string heard, int[] cuts)
+    {
+        Assert.Equal(cuts, VoicevoxMoraMode.WordCuts(text, Heard(heard.Replace(" ", ""))));
+    }
+
     [Fact]
     public void Accent_IsWhereThePitchFalls()
     {
@@ -265,9 +279,12 @@ public class MoraAlignmentTests
         Assert.Equal(3, VoicevoxMoraQuery.EstimateAccent([5.6, 5.9, 5.9, 5.6, 5.55]));
         Assert.Equal(4, VoicevoxMoraQuery.EstimateAccent([5.6, 5.8, 5.82, 5.83]));    // no fall: flat (the length)
         Assert.Equal(2, VoicevoxMoraQuery.EstimateAccent([5.6, 5.9, 0, 5.5]));        // an unvoiced mora between
-        var pitches = VoicevoxMoraQuery.AccentPitches([5.6, 5.8, 0, 5.7], 2);
-        Assert.True(pitches[1] > pitches[0] && pitches[1] > pitches[3]);
-        Assert.Equal(0, pitches[2]);
+        // Said flat (4): moved to 2, only the morae after the second go down, by the phrase's step (5.75 - 5.6 = 0.15).
+        var pitches = VoicevoxMoraQuery.AccentPitches([5.6, 5.8, 0, 5.7], 4, 2);
+        Assert.Equal([5.6, 5.8, 0, 5.55], pitches);
+        // Moved to 1: the first goes up, the second down.
+        Assert.Equal([5.75, 5.65, 0, 5.55], VoicevoxMoraQuery.AccentPitches([5.6, 5.8, 0, 5.7], 4, 1));
+        Assert.Equal([5.6, 5.8, 0, 5.7], VoicevoxMoraQuery.AccentPitches([5.6, 5.8, 0, 5.7], 4, 4));
     }
 
     [Fact]

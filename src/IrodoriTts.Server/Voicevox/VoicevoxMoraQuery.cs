@@ -191,7 +191,7 @@ internal sealed class VoicevoxMoraQuery
     /// <summary>
     /// <paramref name="accentPhrases"/> with the measured lengths (<paramref name="lengths"/>) and pitch
     /// (<paramref name="pitch"/>) written in; a phrase whose accent is not <paramref name="accents"/>' (the one the
-    /// speech was reported with) gets the pitch of its accent instead (see <see cref="AccentPitches"/>).
+    /// speech was reported with) gets its pitch moved to its accent (see <see cref="AccentPitches"/>).
     /// </summary>
     public JsonArray WithValues(JsonArray accentPhrases, (MoraMeasure[][] Moras, double[] Pauses) measured, bool lengths, bool pitch,
         Func<int, int?>? accents = null)
@@ -208,7 +208,7 @@ internal sealed class VoicevoxMoraQuery
                 var values = measured.Moras[s].Skip(m).Take(moras.Count).ToArray();
                 m += moras.Count;
                 double[] pitches = values.Select(v => v.Pitch).ToArray();
-                if (pitch && accents?.Invoke(i) is int reported && reported != Phrases[i].Accent) pitches = AccentPitches(pitches, Phrases[i].Accent);
+                if (pitch && accents?.Invoke(i) is int reported && reported != Phrases[i].Accent) pitches = AccentPitches(pitches, reported, Phrases[i].Accent);
                 for (int k = 0; k < moras.Count; k++)
                 {
                     if (lengths)
@@ -264,27 +264,26 @@ internal sealed class VoicevoxMoraQuery
     }
 
     /// <summary>
-    /// Pitch for a phrase said with its accent at <paramref name="accent"/> (Tokyo Japanese: the first mora low unless
-    /// it is the accented one, high up to the accented mora, low after it), in the range the phrase was said in.
-    /// Unvoiced morae stay unvoiced.
+    /// The pitch of a phrase said with its accent at <paramref name="from"/> (<paramref name="pitches"/>, as measured)
+    /// moved to its accent at <paramref name="to"/>: only the morae whose height differs between the two (Tokyo
+    /// Japanese: the first mora low unless it is the accented one, high up to the accented mora, low after it) go up or
+    /// down, by the step between the phrase's high and low morae (0.1 to 0.25; 0.2 when it cannot be told). The rest
+    /// of the contour is the speech's own, and moving back gives the measured pitch again. Unvoiced morae stay unvoiced.
     /// </summary>
-    public static double[] AccentPitches(IReadOnlyList<double> pitches, int accent)
+    public static double[] AccentPitches(IReadOnlyList<double> pitches, int from, int to)
     {
         int n = pitches.Count;
-        var voiced = pitches.Where(p => p > 0).ToList();
-        if (voiced.Count == 0) return pitches.ToArray();
-        double high = voiced.Max();
-        double range = Math.Clamp(high - voiced.Min(), 0.15, 0.35), low = high - range;
-        var result = new double[n];
+        var result = pitches.ToArray();
+        if (from == to || n == 0) return result;
+        bool High(int accent, int i) => accent <= 1 ? i == 0 : i >= 1 && i < accent;
+        var high = Enumerable.Range(0, n).Where(i => pitches[i] > 0 && High(from, i)).Select(i => pitches[i]).ToList();
+        var low = Enumerable.Range(0, n).Where(i => pitches[i] > 0 && !High(from, i)).Select(i => pitches[i]).ToList();
+        double step = high.Count > 0 && low.Count > 0 ? Math.Clamp(high.Average() - low.Average(), 0.1, 0.25) : 0.2;
         for (int i = 0; i < n; i++)
         {
-            int position = i + 1;
-            double p = accent == 1
-                ? (position == 1 ? high : low + range * 0.3 * (n - position) / Math.Max(1, n - 1))
-                : position == 1 ? low + range * 0.4
-                : position <= accent ? high - 0.02 * (position - 2)
-                : low;
-            result[i] = pitches[i] > 0 ? Math.Round(p, MoraAlignment.Decimals) : 0;
+            if (pitches[i] <= 0) continue;
+            int change = (High(to, i) ? 1 : 0) - (High(from, i) ? 1 : 0);
+            result[i] = Math.Round(pitches[i] + change * step, MoraAlignment.Decimals);
         }
         return result;
     }

@@ -251,30 +251,141 @@ internal sealed class VoicevoxMoraMode(Task<IPhonemeRecognizer?> recognizer, Voi
         var result = new JsonArray();
         for (int i = 0; i < pieces.Count; i++)
         {
-            var phrase = (JsonObject)pieces[i].DeepClone();
-            if (heard[i].Count > 0)
+            if (heard[i].Count == 0)
             {
-                string? previous = null;
-                var moras = new JsonArray();
-                foreach (var m in heard[i])
-                {
-                    moras.Add(new JsonObject
-                    {
-                        ["text"] = VoicevoxMoras.Text(m.Consonant, m.Vowel, previous),
-                        ["consonant"] = m.Consonant,
-                        ["consonant_length"] = m.Consonant is null ? null : VoicevoxMoraQuery.DefaultConsonantLength,
-                        ["vowel"] = m.Vowel,
-                        ["vowel_length"] = VoicevoxMoraQuery.DefaultVowelLength,
-                        ["pitch"] = 0.0,
-                    });
-                    previous = m.Vowel;
-                }
-                phrase["moras"] = moras;
-                phrase["accent"] = moras.Count;
+                result.Add(pieces[i].DeepClone());
+                continue;
             }
-            result.Add(phrase);
+            string? previous = null;
+            var moras = new List<JsonObject>();
+            foreach (var m in heard[i])
+            {
+                moras.Add(new JsonObject
+                {
+                    ["text"] = VoicevoxMoras.Text(m.Consonant, m.Vowel, previous),
+                    ["consonant"] = m.Consonant,
+                    ["consonant_length"] = m.Consonant is null ? null : VoicevoxMoraQuery.DefaultConsonantLength,
+                    ["vowel"] = m.Vowel,
+                    ["vowel_length"] = VoicevoxMoraQuery.DefaultVowelLength,
+                    ["pitch"] = 0.0,
+                });
+                previous = m.Vowel;
+            }
+            // A phrase per word of the piece; the last keeps the piece's pause and question.
+            var words = WordCuts(texts[i], heard[i]);
+            words.Add(moras.Count);
+            int start = 0;
+            foreach (int end in words)
+            {
+                bool last = end == moras.Count;
+                result.Add(new JsonObject
+                {
+                    ["moras"] = new JsonArray(moras.GetRange(start, end - start).Select(m => (JsonNode)m).ToArray()),
+                    ["accent"] = end - start,
+                    ["pause_mora"] = last ? pieces[i]["pause_mora"]?.DeepClone() : null,
+                    ["is_interrogative"] = last && (bool?)pieces[i]["is_interrogative"] == true,
+                });
+                start = end;
+            }
         }
         return (result, texts);
+    }
+
+    /// <summary>
+    /// Where the words of <paramref name="text"/> begin in <paramref name="heard"/> (mora indices, ascending, none at
+    /// either end). A word begins where kanji, katakana or other letters follow hiragana (明日の｜会議は｜午後三時から｜
+    /// 始まります); its place among the morae comes from lining the text up with them (dynamic programming): kana
+    /// match the morae heard, at a cost where they differ, and a run of other characters takes any number of morae,
+    /// at a cost the further it is from about two a character.
+    /// </summary>
+    internal static List<int> WordCuts(string text, IReadOnlyList<DecodedMora> heard)
+    {
+        // The text as units: a kana mora (its phonemes; は and へ may be read ワ and エ) or a run of other letters.
+        var units = new List<(string? Consonant, string? Vowel, string? Alternative, int Letters, bool WordStart)>();
+        var chars = new List<string>();
+        var elements = System.Globalization.StringInfo.GetTextElementEnumerator(text);
+        while (elements.MoveNext()) chars.Add((string)elements.Current);
+        // 0 hiragana, 1 katakana (and ー), 2 other letters and digits, 3 not said (punctuation, spaces, symbols).
+        static int Script(string c) => c.Length == 1 && c[0] is >= 'ぁ' and <= 'ゖ' ? 0
+            : c.Length == 1 && c[0] is >= 'ァ' and <= 'ヶ' or 'ー' ? 1
+            : c.Any(char.IsLetterOrDigit) ? 2 : 3;
+        int previousScript = 3;
+        for (int i = 0; i < chars.Count;)
+        {
+            int script = Script(chars[i]), end = i + 1;
+            if (script == 3) { i = end; continue; }
+            while (end < chars.Count && Script(chars[end]) == script) end++;
+            bool start = script != 0 && previousScript == 0;
+            if (script == 2) units.Add((null, null, null, end - i, start));
+            else if (VoicevoxMoras.Split(string.Concat(chars.GetRange(i, end - i))) is { } split)
+            {
+                foreach (var m in split)
+                {
+                    string? alternative = script != 0 ? null : m.Text == "ハ" ? "w" : m.Text == "ヘ" ? "" : null;
+                    units.Add((m.Consonant, m.Vowel, alternative, 0, start));
+                    start = false;
+                }
+            }
+            previousScript = script;
+            i = end;
+        }
+        int u = units.Count, n = heard.Count;
+        var cuts = new List<int>();
+        if (u == 0 || n == 0 || !units.Skip(1).Any(x => x.WordStart)) return cuts;
+
+        const double Missing = 1, Extra = 1, Different = 1, PerMora = 0.25, Silent = 2;
+        bool Same((string? Consonant, string? Vowel, string? Alternative, int, bool) unit, DecodedMora m)
+        {
+            if (!string.Equals(unit.Vowel, m.Vowel, StringComparison.OrdinalIgnoreCase)) return false;
+            return unit.Consonant == m.Consonant || unit.Alternative is { } alt && (alt.Length == 0 ? null : alt) == m.Consonant;
+        }
+        var cost = new double[u + 1, n + 1];
+        var back = new (int U, int J)[u + 1, n + 1];
+        for (int a = 0; a <= u; a++)
+        {
+            for (int j = 0; j <= n; j++)
+            {
+                if (a == 0 && j == 0) continue;
+                double best = double.PositiveInfinity;
+                (int, int) from = default;
+                void Try(int pa, int pj, double step)
+                {
+                    if (pa < 0 || pj < 0 || double.IsPositiveInfinity(cost[pa, pj])) return;
+                    if (cost[pa, pj] + step < best) { best = cost[pa, pj] + step; from = (pa, pj); }
+                }
+                if (j > 0) Try(a, j - 1, Extra);
+                if (a > 0)
+                {
+                    var unit = units[a - 1];
+                    if (unit.Letters == 0)
+                    {
+                        Try(a - 1, j, Missing);
+                        if (j > 0) Try(a - 1, j - 1, Same(unit, heard[j - 1]) ? 0 : Different);
+                    }
+                    else
+                    {
+                        double expected = 2.0 * unit.Letters;
+                        for (int k = 0; k <= Math.Min(j, 4 * unit.Letters + 2); k++) Try(a - 1, j - k, k == 0 ? Silent : PerMora * Math.Abs(k - expected));
+                    }
+                }
+                cost[a, j] = best;
+                back[a, j] = from;
+            }
+        }
+        // Each unit's first mora on the best path.
+        var startOf = new int[u];
+        for (int a = u, j = n; a > 0 || j > 0;)
+        {
+            var (pa, pj) = back[a, j];
+            if (pa == a - 1) startOf[a - 1] = pj;
+            (a, j) = (pa, pj);
+        }
+        for (int a = 1; a < u; a++)
+        {
+            int c = startOf[a];
+            if (units[a].WordStart && c > 0 && c < n && (cuts.Count == 0 || c > cuts[^1])) cuts.Add(c);
+        }
+        return cuts;
     }
 
     /// <summary>
