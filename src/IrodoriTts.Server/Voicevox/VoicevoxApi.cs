@@ -489,9 +489,10 @@ internal static class VoicevoxApi
             foreach (var node in waves)
             {
                 AudioData audio;
+                if (node is not JsonValue value || !value.TryGetValue<string>(out var base64)) return Detail(422, "WAV (base64) のリストを送ってください。");
                 try
                 {
-                    audio = WavFile.Read(new MemoryStream(Convert.FromBase64String(node!.GetValue<string>())));
+                    audio = WavFile.Read(new MemoryStream(Convert.FromBase64String(base64)));
                 }
                 catch (Exception ex) when (ex is FormatException or InvalidDataException or NotSupportedException or InvalidOperationException or EndOfStreamException)
                 {

@@ -301,6 +301,17 @@ public class VoicevoxApiTests
         Assert.NotNull(JsonNode.Parse(await r.Content.ReadAsStringAsync())!["detail"]);
     }
 
+    [Theory]
+    [InlineData("[null]")]
+    [InlineData("[1]")]
+    [InlineData("[{}]")]
+    public async Task ConnectWaves_RefusesItemsThatAreNotBase64Strings(string body)
+    {
+        await using var s = await Start();
+        var r = await s.PostJsonAsync("/connect_waves", body);
+        Assert.Equal((HttpStatusCode)422, r.StatusCode);
+    }
+
     [Fact]
     public async Task ConnectWaves_RefusesUnrelatedSampleRates()
     {
