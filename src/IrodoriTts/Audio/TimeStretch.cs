@@ -72,8 +72,10 @@ public static class TimeStretch
     /// WSOLA's frames and searches reach about a frame past where they are read, so a piece only skipped in the time
     /// map would still be heard at its edges. Where a cut joins two pieces, their ends cross-fade (at most 5 ms, and
     /// half of either piece), so that the join does not click; the boundary between them is the middle of the fade.
+    /// <paramref name="all"/> covers the input in order; the pieces returned are those of non-zero length, in order.
+    /// (PSOLA's pulses reach past where they are read too: the singing takes its cuts out with this.)
     /// </summary>
-    private static (float[] Signal, List<StretchPiece> Pieces) WithoutCuts(float[] mono, int sampleRate, List<StretchPiece> all)
+    public static (float[] Signal, List<StretchPiece> Pieces) WithoutCuts(float[] mono, int sampleRate, IReadOnlyList<StretchPiece> all)
     {
         int maxFade = Math.Max(2, sampleRate / 200);
         var work = new float[mono.Length];

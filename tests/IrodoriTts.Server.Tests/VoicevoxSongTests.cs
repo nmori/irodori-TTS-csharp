@@ -222,6 +222,42 @@ public class VoicevoxSongTests
         Assert.Equal((int)Math.Round(12057.0 * 192000 / VoicevoxSong.FrameRate), wav.Samples[0].Length);
     }
 
+    [Theory]
+    [InlineData(30)]
+    [InlineData(90)]
+    public void APhonemeSetToNoFrames_IsNotHeard(int vowelFrames)
+    {
+        // あ, then た whose t is a 1 kHz burst, set to 0 frames in the editor. PSOLA's pulses reach a period past where
+        // they are read: skipped only in the time map, the burst was heard at the join.
+        const int rate = 24000;
+        static float[] Tone(double hz, double seconds) =>
+            Enumerable.Range(0, (int)(seconds * rate)).Select(i => (float)(0.3 * Math.Sin(2 * Math.PI * hz * i / rate))).ToArray();
+        var vowel = Tone(200, 0.25);
+        var burst = Tone(1000, 0.08);
+        var speech = vowel.Concat(burst).Concat(vowel).ToArray();
+        int l = vowel.Length, b = burst.Length;
+        var spans = new[] { new MoraSpan(0, 0, l), new MoraSpan(l, l + b, l + b + l) };
+        var moras = new[] { new SongMora(-1, 1, false, true), new SongMora(2, 3, false, false) };
+        var phonemes = new[] { new SongPhoneme("pau", 10, 0), new SongPhoneme("a", vowelFrames, 1), new SongPhoneme("t", 0, 2), new SongPhoneme("a", vowelFrames, 2), new SongPhoneme("pau", 10, 3) };
+        int frames = phonemes.Sum(p => p.Frames);
+        var f0 = Enumerable.Range(0, frames).Select(f => f >= 10 && f < frames - 10 ? 200.0 : 0).ToArray();
+        var volume = f0.Select(h => h > 0 ? 1.0 : 0).ToArray();
+        var sung = VoicevoxSong.Render(speech, rate, Prosody.EstimateF0(speech, rate), spans, phonemes, moras, f0, volume);
+        Assert.Equal((int)Math.Round(frames * rate / VoicevoxSong.FrameRate), sung.Length);
+        double Power(double hz)
+        {
+            double re = 0, im = 0;
+            for (int i = 0; i < sung.Length; i++)
+            {
+                re += sung[i] * Math.Cos(2 * Math.PI * hz * i / rate);
+                im += sung[i] * Math.Sin(2 * Math.PI * hz * i / rate);
+            }
+            return (re * re + im * im) / sung.Length;
+        }
+        // 1 kHz against 200 Hz: about 1e-5 before (the burst's edges), 1e-9 with the burst taken out.
+        Assert.True(Power(1000) < 1e-7 * Power(200), $"1 kHz {Power(1000)}, 200 Hz {Power(200)}");
+    }
+
     [Fact]
     public void Phonemes_AreLaidOutAsVoicevoxDoes()
     {

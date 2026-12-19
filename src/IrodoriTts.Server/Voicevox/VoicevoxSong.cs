@@ -358,6 +358,17 @@ internal static class VoicevoxSong
         }
         Gap(phonemes.Count, speech.Length);
 
+        // A stretch said in no time (a phoneme set to 0 frames, or a consonant the query does not have) is taken out
+        // of the speech first: PSOLA's pulses reach a period past where they are read, so a stretch only skipped in
+        // the time map would still be heard at its edges.
+        var track = Voiced(speechF0, spans, moras, phonemes);
+        if (pieces.Any(p => p.Length == 0 && p.End > p.Start))
+        {
+            var kept = pieces.Where(p => p.Length > 0).ToList();
+            (speech, pieces) = TimeStretch.WithoutCuts(speech, rate, pieces);
+            track = Cut(track, speech.Length, kept, pieces);
+        }
+
         // Time and pitch in one pass (TD-PSOLA on the speech's own pitch marks): the output's sample t comes from the
         // speech where the pieces put it, at the query's pitch where both are voiced.
         var outStart = new long[pieces.Count + 1];
@@ -375,7 +386,7 @@ internal static class VoicevoxSong
             int frame = (int)(t / perFrame);
             return frame >= 0 && frame < f0.Length ? f0[frame] : 0;
         }
-        var sung = Prosody.Resynthesize(speech, Voiced(speechF0, spans, moras, phonemes), outLength, SourceAt, TargetAt);
+        var sung = Prosody.Resynthesize(speech, track, outLength, SourceAt, TargetAt);
 
         // Volume, from frame to frame in a straight line.
         for (int i = 0; i < sung.Length; i++)
@@ -388,6 +399,26 @@ internal static class VoicevoxSong
             sung[i] = (float)(sung[i] * (va + (vb - va) * w));
         }
         return sung;
+    }
+
+    /// <summary>
+    /// <paramref name="f0"/> on the speech with its cuts taken out (<paramref name="length"/> samples): the pieces
+    /// <paramref name="before"/> are now at <paramref name="after"/>.
+    /// </summary>
+    private static F0Track Cut(F0Track f0, int length, IReadOnlyList<StretchPiece> before, IReadOnlyList<StretchPiece> after)
+    {
+        var hz = new double[length / f0.Hop + 1];
+        int i = 0;
+        for (int f = 0; f < hz.Length; f++)
+        {
+            int at = f * f0.Hop;
+            while (i + 1 < after.Count && at >= after[i].End) i++;
+            if (after.Count == 0) break;
+            var (b, a) = (before[i], after[i]);
+            double old = a.End > a.Start ? b.Start + (at - a.Start) * (double)(b.End - b.Start) / (a.End - a.Start) : b.Start;
+            hz[f] = f0.Hz[Math.Clamp((int)Math.Round(old / f0.Hop), 0, f0.Hz.Length - 1)];
+        }
+        return f0 with { Hz = hz };
     }
 
     /// <summary>
